@@ -34,7 +34,6 @@ sealed class AccountWindow : Form
     private TextWriter input;
     private bool duplicate;
     private bool authFailed;
-    private bool proxyFailed;
     private bool transportConnected;
     private bool joined;
     private bool closing;
@@ -42,21 +41,18 @@ sealed class AccountWindow : Form
     private string disconnectReason;
     private DateTime reconnectAt;
     private bool started;
-    private readonly Socks5Settings socks5;
-    internal Socks5Settings Route { get { return socks5; } }
     internal bool Ended { get; private set; }
     internal bool WaitingReconnect { get { return reconnectAt != DateTime.MinValue; } }
     internal string AccountName { get; private set; }
     internal string SessionStatus { get { return status.Text; } }
     internal event EventHandler SessionChanged;
 
-    public AccountWindow(string accountName, string password, bool walk, Socks5Settings proxy = null, bool reconnect = true)
+    public AccountWindow(string accountName, string password, bool walk, bool reconnect = true)
     {
-        socks5 = proxy ?? Socks5Settings.Direct;
         AccountName = accountName;
         loginPassword = password;
         pendingPassword = password;
-        Text = "MCC · " + accountName + " · " + socks5.DisplayName;
+        Text = "MCC · " + accountName;
         Width = 940;
         Height = 680;
         MinimumSize = new Size(630, 430);
@@ -228,7 +224,6 @@ sealed class AccountWindow : Form
         pendingPassword = loginPassword;
         duplicate = false;
         authFailed = false;
-        proxyFailed = false;
         transportConnected = false;
         joined = false;
         walkRequested = false;
@@ -264,7 +259,10 @@ sealed class AccountWindow : Form
                 StandardOutputEncoding = Encoding.UTF8, StandardErrorEncoding = Encoding.UTF8
             };
             start.EnvironmentVariables["MCC_MANUAL_MOVEMENT_FILE"] = control;
-            socks5.ConfigureProcess(start);
+            start.EnvironmentVariables.Remove("MCC_SOCKS5_HOST");
+            start.EnvironmentVariables.Remove("MCC_SOCKS5_PORT");
+            start.EnvironmentVariables.Remove("MCC_SOCKS5_USERNAME");
+            start.EnvironmentVariables.Remove("MCC_SOCKS5_PASSWORD");
             var process = new Process { StartInfo = start, EnableRaisingEvents = true };
             child = process;
             process.OutputDataReceived += delegate(object sender, DataReceivedEventArgs args) {
@@ -282,7 +280,6 @@ sealed class AccountWindow : Form
                     startupTimer.Stop();
                     StopMovement();
                     string reason = duplicate ? "此账号已登录" :
-                        proxyFailed ? (socks5.IsLocalBind ? "连接失败 · 请检查本机 IP (" + socks5.LocalBindIp + ")" : "连接失败 · 请检查 SOCKS5 设置") :
                         startupFailure ?? (status.Text.StartsWith("登录失败") ? status.Text : "已断开");
                     disconnectReason = reason;
                     if (ShouldAutoReconnect(autoReconnect.Checked, closing, duplicate, authFailed))
@@ -300,8 +297,7 @@ sealed class AccountWindow : Form
             }); };
             process.Start();
             input = new StreamWriter(process.StandardInput.BaseStream, new UTF8Encoding(false));
-            SetStatus(socks5.IsLocalBind ? "正在通过本机 IP (" + socks5.LocalBindIp + ") 连接…" :
-                socks5.Enabled ? "正在通过 SOCKS5 连接…" : "正在连接游戏服务器…");
+            SetStatus("正在连接游戏服务器…");
             process.BeginOutputReadLine();
             process.BeginErrorReadLine();
             startupTimer.Start();
@@ -321,9 +317,7 @@ sealed class AccountWindow : Form
         startupTimer.Stop();
         if (joined || Ended || child == null || child.HasExited) return;
         pendingPassword = null;
-        startupFailure = transportConnected ? "登录超时 · 游戏服务器未完成握手" :
-            socks5.IsLocalBind ? "连接超时 · 本机 IP (" + socks5.LocalBindIp + ") 或服务器无响应" :
-            socks5.Enabled ? "连接超时 · SOCKS5 或服务器无响应" : "连接超时 · 游戏服务器无响应";
+        startupFailure = transportConnected ? "登录超时 · 游戏服务器未完成握手" : "连接超时 · 游戏服务器无响应";
         AddLine(startupFailure);
         SetStatus(startupFailure);
         try { child.Kill(); }
@@ -372,17 +366,10 @@ sealed class AccountWindow : Form
         OnUi(delegate {
             AddLine(line);
             string message = Regex.Replace(line, @"§[0-9A-FK-ORa-fk-or]", "").Trim();
-            if (message == "[MCC] MCC_SOCKS5_CONNECTION_FAILED")
-            {
-                proxyFailed = true;
-                SetStatus(socks5.IsLocalBind ? "连接失败 · 请检查本机 IP (" + socks5.LocalBindIp + ")" : "连接失败 · 请检查 SOCKS5 设置");
-                return;
-            }
             if (message == "[MCC] Version is supported.")
             {
                 transportConnected = true;
-                SetStatus(socks5.IsLocalBind ? "本机 IP 已连通 · 等待游戏登录…" :
-                    socks5.Enabled ? "代理已连通 · 等待游戏登录…" : "服务器已连通 · 等待游戏登录…");
+                SetStatus("服务器已连通 · 等待游戏登录…");
             }
             if (!joined && transportConnected && message.StartsWith("[ERROR] SocketException:", StringComparison.Ordinal))
             {

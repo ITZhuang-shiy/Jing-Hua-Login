@@ -11,8 +11,6 @@ using System.Windows.Forms;
 
 sealed class AccountManager : Form
 {
-    internal const int MaximumAccountsPerRoute = 3;
-    internal const int MaximumActiveAccounts = MaximumAccountsPerRoute;
     private readonly Label sessionCount = new Label();
     private readonly Label empty = new Label();
     private readonly ImageList rowHeight = new ImageList();
@@ -26,21 +24,11 @@ sealed class AccountManager : Form
     private readonly Label savedEmpty = new Label();
     private readonly TabControl views = new TabControl();
     private readonly Label feedback = new Label();
-    private readonly Label proxyState = new Label();
     private readonly Dictionary<string, AccountWindow> accounts =
         new Dictionary<string, AccountWindow>(StringComparer.OrdinalIgnoreCase);
     private readonly CredentialStore vault;
     private Dictionary<string, string> savedAccounts = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
     private bool vaultUnavailable;
-    private readonly ProtectedSettingsFile proxyFile;
-    private readonly ProtectedSettingsFile localIpFile;
-    private readonly LocalIpRelay localIpRelay = new LocalIpRelay();
-    private readonly ComboBox routeModeSelector = new ComboBox();
-    private Button configureRouteButton;
-    private bool updatingModeSelector;
-    private Socks5Profiles proxyProfiles;
-    private Socks5Settings socks5;
-    private LocalIpConfig localIpConfig = LocalIpConfig.Default;
     private bool checkingUpdate;
 
     [STAThread]
@@ -72,36 +60,15 @@ sealed class AccountManager : Form
         return Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "MccMulti", name);
     }
 
-    internal AccountManager(CredentialStore vault, ProtectedSettingsFile proxyFile = null)
+    internal AccountManager(CredentialStore vault)
     {
         this.vault = vault;
-        this.proxyFile = proxyFile ?? new ProtectedSettingsFile(UserFile("socks5-list.dat"), "MCC.MultiAccount.Socks5List.v1");
-        this.localIpFile = proxyFile == null ? new ProtectedSettingsFile(UserFile("local-ip-mode.dat"), "MCC.MultiAccount.LocalIpMode.v1") : null;
-        var legacy = proxyFile == null ? new ProtectedSettingsFile(UserFile("socks5.dat"), "MCC.MultiAccount.Socks5.v1") : null;
-        try
-        {
-            proxyProfiles = Socks5Profiles.Load(this.proxyFile, legacy);
-            socks5 = proxyProfiles.Active;
-        }
-        catch (Exception error)
-        {
-            if (!IsStoreError(error)) throw;
-        }
-        try
-        {
-            if (localIpFile != null) localIpConfig = LocalIpConfig.Load(localIpFile);
-        }
-        catch (Exception error)
-        {
-            if (!IsStoreError(error)) throw;
-            localIpConfig = LocalIpConfig.Default;
-        }
         Text = "MCC 多账号 · 镜花水月";
         StartPosition = FormStartPosition.CenterScreen;
         Font = WorkspaceTheme.Font(10);
         AutoScaleMode = AutoScaleMode.Font;
-        ClientSize = new Size(1020, 620);
-        MinimumSize = new Size(880, 600);
+        ClientSize = new Size(980, 620);
+        MinimumSize = new Size(805, 600);
         BackColor = WorkspaceTheme.Canvas;
         ForeColor = WorkspaceTheme.Ink;
 
@@ -128,33 +95,13 @@ sealed class AccountManager : Form
         server.BackColor = Color.Transparent;
         header.Controls.Add(server);
         var connectionPanel = new FlowLayoutPanel {
-            Dock = DockStyle.Right, Width = 590, Padding = new Padding(0, 23, 16, 0),
+            Dock = DockStyle.Right, Width = 180, Padding = new Padding(0, 23, 16, 0),
             BackColor = Color.Transparent, FlowDirection = FlowDirection.RightToLeft, WrapContents = false
         };
         var checkUpdate = WorkspaceTheme.Button("检查更新", false);
         checkUpdate.Click += delegate { CheckForUpdatesAsync(false); };
         connectionPanel.Controls.Add(checkUpdate);
-        configureRouteButton = WorkspaceTheme.Button("SOCKS5 列表", false);
-        configureRouteButton.Click += delegate { ConfigureRoutes(); };
-        connectionPanel.Controls.Add(configureRouteButton);
-        routeModeSelector.DropDownStyle = ComboBoxStyle.DropDownList;
-        routeModeSelector.Width = 122;
-        routeModeSelector.Font = WorkspaceTheme.Font(9.5f);
-        routeModeSelector.Margin = new Padding(0, 7, 8, 0);
-        routeModeSelector.AccessibleName = "出口模式切换";
-        routeModeSelector.Items.Add("外来代理模式");
-        routeModeSelector.Items.Add("本地多IP模式");
-        updatingModeSelector = true;
-        routeModeSelector.SelectedIndex = localIpConfig.Mode == NetworkRouteMode.LocalMultiIp ? 1 : 0;
-        updatingModeSelector = false;
-        routeModeSelector.SelectedIndexChanged += delegate { OnRouteModeChanged(); };
-        connectionPanel.Controls.Add(routeModeSelector);
-        proxyState.AutoSize = true;
-        proxyState.ForeColor = WorkspaceTheme.Muted;
-        proxyState.Margin = new Padding(0, 10, 8, 0);
-        connectionPanel.Controls.Add(proxyState);
         header.Controls.Add(connectionPanel);
-        RefreshProxyState();
         layout.Controls.Add(header, 0, 0);
 
         var columns = new TableLayoutPanel { Dock = DockStyle.Fill, ColumnCount = 3, RowCount = 1, Margin = Padding.Empty };
@@ -236,119 +183,6 @@ sealed class AccountManager : Form
     {
         foreach (var window in new List<AccountWindow>(accounts.Values))
             window.Close();
-    }
-
-    private void RefreshProxyState()
-    {
-        bool isLocal = localIpConfig.Mode == NetworkRouteMode.LocalMultiIp;
-        if (configureRouteButton != null)
-            configureRouteButton.Text = isLocal ? "本地 IP 列表" : "SOCKS5 列表";
-
-        if (isLocal)
-        {
-            int ipCount = localIpConfig.GetEffectiveLocalIps().Count;
-            int capacity = ipCount * MaximumAccountsPerRoute;
-            proxyState.Text = ipCount > 0
-                ? "本地 " + ipCount + " IP（上限 " + capacity + "）"
-                : "未检测到本机 IP";
-            return;
-        }
-
-        if (proxyProfiles == null || socks5 == null)
-        {
-            proxyState.Text = "请检查设置";
-            return;
-        }
-        var pool = proxyProfiles.GetPoolRoutes();
-        int proxyCount = Math.Max(0, pool.Count - 1);
-        int cap = pool.Count * MaximumAccountsPerRoute;
-        proxyState.Text = proxyCount > 0
-            ? "直连+" + proxyCount + "代理（上限 " + cap + "）"
-            : "直连（上限 " + cap + "）";
-    }
-
-    private void OnRouteModeChanged()
-    {
-        if (updatingModeSelector) return;
-        var targetMode = routeModeSelector.SelectedIndex == 1
-            ? NetworkRouteMode.LocalMultiIp
-            : NetworkRouteMode.ExternalProxy;
-        if (targetMode == localIpConfig.Mode) return;
-
-        var updated = localIpConfig.WithMode(targetMode);
-        if (targetMode == NetworkRouteMode.LocalMultiIp && updated.LocalIps.Count == 0)
-            updated = updated.WithLocalIps(updated.GetEffectiveLocalIps());
-
-        try { updated.Save(localIpFile); }
-        catch (Exception error)
-        {
-            if (!IsStoreError(error)) throw;
-        }
-        localIpConfig = updated;
-        RefreshProxyState();
-        RefreshSessions();
-
-        if (targetMode == NetworkRouteMode.LocalMultiIp)
-        {
-            int count = localIpConfig.GetEffectiveLocalIps().Count;
-            ShowFeedback("已切换为「本地多IP模式」：当前共 " + count + " 个本机 IP（每 IP 限 " + MaximumAccountsPerRoute + " 个，总上限 " + (count * MaximumAccountsPerRoute) + " 个）。", count == 0);
-        }
-        else
-        {
-            int cap = TotalCapacity();
-            ShowFeedback("已切换为「外来代理模式」：前 " + MaximumAccountsPerRoute + " 个直连，后续走 SOCKS5 代理池（总上限 " + cap + " 个）。", false);
-        }
-    }
-
-    private void ConfigureRoutes()
-    {
-        if (localIpConfig.Mode == NetworkRouteMode.LocalMultiIp) EditLocalIps();
-        else EditProxy();
-    }
-
-    private void EditLocalIps()
-    {
-        using (var dialog = new LocalIpListDialog(localIpConfig))
-        {
-            if (dialog.ShowDialog(this) != DialogResult.OK) return;
-            var updated = localIpConfig.WithLocalIps(dialog.ResultIps);
-            try { updated.Save(localIpFile); }
-            catch (Exception error)
-            {
-                if (!IsStoreError(error)) throw;
-                ShowFeedback("无法保存本地 IP 列表，请检查本机存储权限。", true);
-                return;
-            }
-            localIpConfig = updated;
-            RefreshProxyState();
-            RefreshSessions();
-            int count = localIpConfig.LocalIps.Count;
-            ShowFeedback("已保存本地 IP 列表：共 " + count + " 个本机 IP（每 IP 限 " + MaximumAccountsPerRoute + " 个，总上限 " + (count * MaximumAccountsPerRoute) + " 个）。", false);
-        }
-    }
-
-    private void EditProxy()
-    {
-        using (var dialog = new Socks5ListDialog(proxyProfiles))
-        {
-            if (dialog.ShowDialog(this) != DialogResult.OK) return;
-            try { dialog.Result.Save(proxyFile); }
-            catch (Exception error)
-            {
-                if (!IsStoreError(error)) throw;
-                ShowFeedback("无法保存 SOCKS5 设置，请检查本机存储权限。", true);
-                return;
-            }
-            proxyProfiles = dialog.Result;
-            socks5 = proxyProfiles.Active;
-            RefreshProxyState();
-            RefreshSessions();
-            var pool = proxyProfiles.GetPoolRoutes();
-            int proxyCount = Math.Max(0, pool.Count - 1);
-            int capacity = pool.Count * MaximumAccountsPerRoute;
-            ShowFeedback("已保存 IP 池：前 " + MaximumAccountsPerRoute + " 个账号直连，后续自动分配 " +
-                proxyCount + " 条代理（每 IP 限 " + MaximumAccountsPerRoute + " 个，总上限 " + capacity + " 个）。", false);
-        }
     }
 
     private Control BuildLoginPanel()
@@ -507,9 +341,8 @@ sealed class AccountManager : Form
         sessions.AccessibleName = "账号会话";
         sessions.BackColor = WorkspaceTheme.Canvas;
         sessions.ForeColor = WorkspaceTheme.Ink;
-        sessions.Columns.Add("用户名", 120);
-        sessions.Columns.Add("出口线路", 150);
-        sessions.Columns.Add("登录状态", 210);
+        sessions.Columns.Add("用户名", 145);
+        sessions.Columns.Add("登录状态", 270);
         rowHeight.ImageSize = new Size(1, 38);
         sessions.SmallImageList = rowHeight;
         sessions.OwnerDraw = true;
@@ -572,8 +405,8 @@ sealed class AccountManager : Form
             e.Graphics.DrawLine(pen, e.Bounds.Left, e.Bounds.Bottom - 1, e.Bounds.Right, e.Bounds.Bottom - 1);
         var bounds = Rectangle.Inflate(e.Bounds, -12, 0);
         string value = e.SubItem.Text;
-        Color textColor = e.ColumnIndex == 1 ? WorkspaceTheme.Muted : WorkspaceTheme.Ink;
-        if (e.ColumnIndex == 2)
+        Color textColor = WorkspaceTheme.Ink;
+        if (e.ColumnIndex == 1)
         {
             int split = value.IndexOf(" · ", StringComparison.Ordinal);
             string label = split < 0 ? value : value.Substring(0, split);
@@ -630,7 +463,7 @@ sealed class AccountManager : Form
         sessions.Visible = hasSessions;
         empty.Visible = !hasSessions;
         sessions.TabStop = hasSessions;
-        sessionCount.Text = CountActiveAccounts() + " / " + TotalCapacity() + " 个运行中";
+        sessionCount.Text = CountActiveAccounts() + " 个运行中";
         ResizeSessionColumns();
         sessions.Invalidate();
     }
@@ -640,22 +473,16 @@ sealed class AccountManager : Form
         int width = sessions.Width;
         if (sessions.Items.Count * rowHeight.ImageSize.Height + 24 > sessions.Height)
             width -= SystemInformation.VerticalScrollBarWidth;
-        int usernameWidth = Math.Max(96, width / 4);
-        int routeWidth = Math.Max(110, width * 3 / 10);
+        int usernameWidth = Math.Max(100, width / 3);
         sessions.BeginUpdate();
         sessions.Columns[0].Width = usernameWidth;
-        sessions.Columns[1].Width = routeWidth;
-        sessions.Columns[2].Width = Math.Max(0, width - usernameWidth - routeWidth);
+        sessions.Columns[1].Width = Math.Max(0, width - usernameWidth);
         sessions.EndUpdate();
     }
 
     protected override void Dispose(bool disposing)
     {
-        if (disposing)
-        {
-            rowHeight.Dispose();
-            localIpRelay.Dispose();
-        }
+        if (disposing) rowHeight.Dispose();
         base.Dispose(disposing);
     }
 
@@ -695,11 +522,10 @@ sealed class AccountManager : Form
 
         string secret;
         if (!ReadForm(out name, out secret)) return;
-        if (!CanStartAccount()) return;
 
         password.Clear();
         if (StartAccount(name, secret, true, remember.Checked))
-            ShowFeedback(name + " 正在连接 · " + accounts[name].Route.DisplayName, false);
+            ShowFeedback(name + " 正在连接", false);
     }
 
     private bool ReadForm(out string name, out string secret)
@@ -729,19 +555,17 @@ sealed class AccountManager : Form
             if (!existing.Ended) return false;
             existing.Close();
         }
-        var assignedRoute = AllocateRoute();
-        if (assignedRoute == null) return false;
         string pendingSave = saveOnSuccess ? secret : null;
-        var window = new AccountWindow(name, secret, autoWalk.Checked, assignedRoute, autoReconnect.Checked);
-        var item = new ListViewItem(new[] { name, assignedRoute.DisplayName, window.SessionStatus }) { Tag = window };
-        item.ToolTipText = assignedRoute.DisplayName + " · " + window.SessionStatus;
+        var window = new AccountWindow(name, secret, autoWalk.Checked, autoReconnect.Checked);
+        var item = new ListViewItem(new[] { name, window.SessionStatus }) { Tag = window };
+        item.ToolTipText = window.SessionStatus;
         accounts.Add(name, window);
         sessions.Items.Add(item);
         item.Selected = true;
         RefreshSessions();
         window.SessionChanged += delegate {
-            item.SubItems[2].Text = window.SessionStatus;
-            item.ToolTipText = assignedRoute.DisplayName + " · " + window.SessionStatus;
+            item.SubItems[1].Text = window.SessionStatus;
+            item.ToolTipText = window.SessionStatus;
             sessions.Invalidate();
             if (window.Ended) RefreshSessions();
             if (pendingSave != null && window.SessionStatus.StartsWith("已登录", StringComparison.Ordinal))
@@ -784,31 +608,18 @@ sealed class AccountManager : Form
             ShowFeedback("请先勾选要登录的账号。", true);
             return;
         }
-        if (localIpConfig.Mode == NetworkRouteMode.ExternalProxy && socks5 == null)
-        {
-            ShowFeedback("无法读取代理列表，请在 SOCKS5 列表中重新保存。", true);
-            return;
-        }
-        if (localIpConfig.Mode == NetworkRouteMode.LocalMultiIp && localIpConfig.GetEffectiveLocalIps().Count == 0)
-        {
-            ShowFeedback("未检测到可用本机 IPv4 地址，请点击「本地 IP 列表」检查或添加。", true);
-            return;
-        }
 
         int started = 0;
         int active = 0;
-        int overLimit = 0;
         foreach (string name in selected)
         {
             AccountWindow existing;
             if (accounts.TryGetValue(name, out existing) && !existing.Ended) active++;
-            else if (AllocateRoute() == null) overLimit++;
             else if (StartAccount(name, savedAccounts[name], false, false)) started++;
         }
 
         string result = "已启动 " + started + " 个账号";
         if (active > 0) result += "，跳过 " + active + " 个运行中的账号";
-        if (overLimit > 0) result += "，" + overLimit + " 个账号未启动（每 IP 最多 " + MaximumAccountsPerRoute + " 个，当前总上限 " + TotalCapacity() + " 个）";
         ShowFeedback(result + "。", started == 0);
         if (started > 0) views.SelectedIndex = 1;
     }
@@ -819,83 +630,6 @@ sealed class AccountManager : Form
         foreach (var account in accounts.Values)
             if (!account.Ended) count++;
         return count;
-    }
-
-    private List<Socks5Settings> GetCurrentPoolRoutes()
-    {
-        if (localIpConfig.Mode == NetworkRouteMode.LocalMultiIp)
-            return localIpConfig.GetPoolRoutes(localIpRelay);
-        return proxyProfiles == null ? new List<Socks5Settings>() : proxyProfiles.GetPoolRoutes();
-    }
-
-    private int TotalCapacity()
-    {
-        if (localIpConfig.Mode == NetworkRouteMode.LocalMultiIp)
-            return localIpConfig.GetEffectiveLocalIps().Count * MaximumAccountsPerRoute;
-        return proxyProfiles == null ? 0 : proxyProfiles.GetPoolRoutes().Count * MaximumAccountsPerRoute;
-    }
-
-    private IEnumerable<Socks5Settings> ActiveRoutes()
-    {
-        foreach (var account in accounts.Values)
-            if (!account.Ended) yield return account.Route;
-    }
-
-    private Socks5Settings AllocateRoute()
-    {
-        return SelectRouteFromPool(GetCurrentPoolRoutes(), ActiveRoutes());
-    }
-
-    internal static Socks5Settings SelectRoute(Socks5Profiles profiles, IEnumerable<Socks5Settings> activeRoutes)
-    {
-        if (profiles == null) return null;
-        return SelectRouteFromPool(profiles.GetPoolRoutes(), activeRoutes);
-    }
-
-    internal static Socks5Settings SelectRouteFromPool(IList<Socks5Settings> poolRoutes, IEnumerable<Socks5Settings> activeRoutes)
-    {
-        if (poolRoutes == null || poolRoutes.Count == 0) return null;
-        var usage = new Dictionary<string, int>(StringComparer.Ordinal);
-        if (activeRoutes != null)
-        {
-            foreach (var active in activeRoutes)
-            {
-                if (active == null) continue;
-                int used;
-                usage.TryGetValue(active.RouteKey, out used);
-                usage[active.RouteKey] = used + 1;
-            }
-        }
-        foreach (var route in poolRoutes)
-        {
-            if (route == null) continue;
-            int used;
-            usage.TryGetValue(route.RouteKey, out used);
-            if (used < MaximumAccountsPerRoute) return route;
-        }
-        return null;
-    }
-
-    private bool CanStartAccount()
-    {
-        if (localIpConfig.Mode == NetworkRouteMode.LocalMultiIp)
-        {
-            if (localIpConfig.GetEffectiveLocalIps().Count == 0)
-                ShowFeedback("未检测到可用本机 IPv4 地址，请点击「本地 IP 列表」检查或添加。", true);
-            else if (AllocateRoute() == null)
-                ShowFeedback("当前本地 IP 均已达单 IP " + MaximumAccountsPerRoute + " 个上限（总上限 " + TotalCapacity() + " 个）。请在「本地 IP 列表」中添加更多本机 IP，或切换至「外来代理模式」。", true);
-            else
-                return true;
-            return false;
-        }
-
-        if (proxyProfiles == null || socks5 == null)
-            ShowFeedback("无法读取代理列表，请在 SOCKS5 列表中重新保存。", true);
-        else if (AllocateRoute() == null)
-            ShowFeedback("可用线路均已达单 IP " + MaximumAccountsPerRoute + " 个上限（当前总上限 " + TotalCapacity() + " 个）。请在「SOCKS5 列表」中添加更多代理，或切换至「本地多IP模式」。", true);
-        else
-            return true;
-        return false;
     }
 
     private void FillSavedAccount()
