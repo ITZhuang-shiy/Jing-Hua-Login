@@ -14,14 +14,26 @@ internal sealed class Socks5Settings
     internal readonly ushort Port;
     internal readonly string Username;
     internal readonly string Password;
+    internal readonly string LocalBindIp;
 
-    internal Socks5Settings(bool enabled, string host, ushort port, string username, string password)
+    internal Socks5Settings(bool enabled, string host, ushort port, string username, string password, string localBindIp = "")
     {
         Enabled = enabled;
         Host = host;
         Port = port;
         Username = username;
         Password = password;
+        LocalBindIp = localBindIp ?? "";
+    }
+
+    internal bool IsLocalBind
+    {
+        get { return LocalBindIp.Length != 0; }
+    }
+
+    internal static Socks5Settings ForLocalIp(string localIp, ushort relayPort, string relayPassword)
+    {
+        return new Socks5Settings(true, "127.0.0.1", relayPort, localIp, relayPassword, localIp);
     }
 
     internal bool IsValid
@@ -47,12 +59,16 @@ internal sealed class Socks5Settings
 
     internal string DisplayName
     {
-        get { return Enabled ? Address : "直连"; }
+        get { return IsLocalBind ? "本机 " + LocalBindIp : (Enabled ? Address : "直连"); }
     }
 
     internal string RouteKey
     {
-        get { return Enabled ? Address.ToLowerInvariant() + "\0" + Username : "DIRECT"; }
+        get
+        {
+            if (IsLocalBind) return "LOCAL:" + LocalBindIp;
+            return Enabled ? Address.ToLowerInvariant() + "\0" + Username : "DIRECT";
+        }
     }
 
     internal static Socks5Settings Read(BinaryReader reader)

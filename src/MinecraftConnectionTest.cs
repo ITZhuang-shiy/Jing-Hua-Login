@@ -1,6 +1,7 @@
 using System;
 using System.Diagnostics;
 using System.IO;
+using System.Net;
 using System.Net.Sockets;
 using System.Text;
 
@@ -13,18 +14,49 @@ internal static class MinecraftConnectionTest
     internal static string Run(Socks5Settings route, string server, int port)
     {
         var elapsed = Stopwatch.StartNew();
-        string phase = route.Enabled ? "连接代理" : "连接服务器";
+        bool useSocks5 = route.Enabled && !route.IsLocalBind;
+        string phase = route.IsLocalBind ? "通过本机 IP 连接服务器" : (useSocks5 ? "连接代理" : "连接服务器");
         bool tunnelReady = false;
         try
         {
-            using (var client = new TcpClient())
+            TcpClient client;
+            if (route.IsLocalBind)
             {
-                var connect = client.ConnectAsync(route.Enabled ? route.Host : server, route.Enabled ? route.Port : port);
-                if (!connect.Wait(Remaining(elapsed))) throw new TimeoutException();
+                IPAddress bindIp;
+                if (!IPAddress.TryParse(route.LocalBindIp, out bindIp))
+                    return "本机 IP 格式无效：" + route.LocalBindIp;
+                try
+                {
+                    client = new TcpClient(new IPEndPoint(bindIp, 0));
+                }
+                catch (SocketException)
+                {
+                    return "本机网卡未配置该 IP（" + route.LocalBindIp + "），请先在 Windows 网络设置中添加。";
+                }
+            }
+            else
+            {
+                client = new TcpClient();
+            }
+
+            using (client)
+            {
+                if (route.IsLocalBind)
+                {
+                    IPAddress targetIp = ResolveTargetAddress(server, IPAddress.Parse(route.LocalBindIp).AddressFamily, elapsed);
+                    if (targetIp == null) return "无法解析游戏服务器地址。";
+                    var connect = client.ConnectAsync(targetIp, port);
+                    if (!connect.Wait(Remaining(elapsed))) throw new TimeoutException();
+                }
+                else
+                {
+                    var connect = client.ConnectAsync(useSocks5 ? route.Host : server, useSocks5 ? route.Port : port);
+                    if (!connect.Wait(Remaining(elapsed))) throw new TimeoutException();
+                }
                 client.NoDelay = true;
                 using (NetworkStream stream = client.GetStream())
                 {
-                    if (route.Enabled)
+                    if (useSocks5)
                     {
                         phase = "SOCKS5 握手";
                         byte[] hello = route.Username.Length == 0 ? new byte[] { 5, 1, 0 } : new byte[] { 5, 2, 0, 2 };
@@ -124,6 +156,18 @@ internal static class MinecraftConnectionTest
         }
         catch (AggregateException) { return Failure(phase, "失败", tunnelReady); }
         catch (SocketException) { return Failure(phase, "失败", tunnelReady); }
+    }
+
+    private static IPAddress ResolveTargetAddress(string host, AddressFamily family, Stopwatch elapsed)
+    {
+        IPAddress parsed;
+        if (IPAddress.TryParse(host, out parsed))
+            return parsed.AddressFamily == family ? parsed : null;
+        var task = Dns.GetHostAddressesAsync(host);
+        if (!task.Wait(Remaining(elapsed))) throw new TimeoutException();
+        foreach (var addr in task.Result)
+            if (addr.AddressFamily == family) return addr;
+        return null;
     }
 
     private static string Failure(string phase, string error, bool connected)

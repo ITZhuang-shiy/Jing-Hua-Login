@@ -282,7 +282,7 @@ sealed class AccountWindow : Form
                     startupTimer.Stop();
                     StopMovement();
                     string reason = duplicate ? "此账号已登录" :
-                        proxyFailed ? "连接失败 · 请检查 SOCKS5 设置" :
+                        proxyFailed ? (socks5.IsLocalBind ? "连接失败 · 请检查本机 IP (" + socks5.LocalBindIp + ")" : "连接失败 · 请检查 SOCKS5 设置") :
                         startupFailure ?? (status.Text.StartsWith("登录失败") ? status.Text : "已断开");
                     disconnectReason = reason;
                     if (ShouldAutoReconnect(autoReconnect.Checked, closing, duplicate, authFailed))
@@ -300,7 +300,8 @@ sealed class AccountWindow : Form
             }); };
             process.Start();
             input = new StreamWriter(process.StandardInput.BaseStream, new UTF8Encoding(false));
-            SetStatus(socks5.Enabled ? "正在通过 SOCKS5 连接…" : "正在连接游戏服务器…");
+            SetStatus(socks5.IsLocalBind ? "正在通过本机 IP (" + socks5.LocalBindIp + ") 连接…" :
+                socks5.Enabled ? "正在通过 SOCKS5 连接…" : "正在连接游戏服务器…");
             process.BeginOutputReadLine();
             process.BeginErrorReadLine();
             startupTimer.Start();
@@ -321,6 +322,7 @@ sealed class AccountWindow : Form
         if (joined || Ended || child == null || child.HasExited) return;
         pendingPassword = null;
         startupFailure = transportConnected ? "登录超时 · 游戏服务器未完成握手" :
+            socks5.IsLocalBind ? "连接超时 · 本机 IP (" + socks5.LocalBindIp + ") 或服务器无响应" :
             socks5.Enabled ? "连接超时 · SOCKS5 或服务器无响应" : "连接超时 · 游戏服务器无响应";
         AddLine(startupFailure);
         SetStatus(startupFailure);
@@ -373,13 +375,14 @@ sealed class AccountWindow : Form
             if (message == "[MCC] MCC_SOCKS5_CONNECTION_FAILED")
             {
                 proxyFailed = true;
-                SetStatus("连接失败 · 请检查 SOCKS5 设置");
+                SetStatus(socks5.IsLocalBind ? "连接失败 · 请检查本机 IP (" + socks5.LocalBindIp + ")" : "连接失败 · 请检查 SOCKS5 设置");
                 return;
             }
             if (message == "[MCC] Version is supported.")
             {
                 transportConnected = true;
-                SetStatus(socks5.Enabled ? "代理已连通 · 等待游戏登录…" : "服务器已连通 · 等待游戏登录…");
+                SetStatus(socks5.IsLocalBind ? "本机 IP 已连通 · 等待游戏登录…" :
+                    socks5.Enabled ? "代理已连通 · 等待游戏登录…" : "服务器已连通 · 等待游戏登录…");
             }
             if (!joined && transportConnected && message.StartsWith("[ERROR] SocketException:", StringComparison.Ordinal))
             {

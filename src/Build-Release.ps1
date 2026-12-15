@@ -38,6 +38,7 @@ $sources = @(
     "$srcDir\AccountWindow.cs",
     "$srcDir\AppUpdater.cs",
     "$srcDir\CredentialStore.cs",
+    "$srcDir\LocalIpMode.cs",
     "$srcDir\MinecraftConnectionTest.cs",
     "$srcDir\ProtectedSettingsFile.cs",
     "$srcDir\Socks5Profiles.cs",
