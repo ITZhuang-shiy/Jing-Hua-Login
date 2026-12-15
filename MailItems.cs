@@ -22,7 +22,8 @@ class MailItems : ChatBot
     // 12 = brief delay after closing 储物空间 before opening 发件草稿
     // 1  = waiting for 发件草稿 to open & load
     // 2  = waiting for recipient chat input
-    // 3  = moving items from backpack (54..89) to attachment slots (10..15)
+    // 3  = Shift-clicking items from backpack (54..89) into 发件草稿 attachments
+    // 35 = verifying server-confirmed attachments in 发件草稿 before clicking send
     // 4  = waiting for send confirmation
     // 5  = brief delay before next mail batch
     private int state;
@@ -55,6 +56,7 @@ class MailItems : ChatBot
     private bool finished;
     private bool draftClosedAfterSend;
     private bool sendConfirmedByChat;
+    private bool draftUpdatedAfterAttach;
 
     public override void Initialize()
     {
@@ -139,6 +141,7 @@ class MailItems : ChatBot
         guiReadyAt = default(DateTime);
         draftClosedAfterSend = false;
         sendConfirmedByChat = false;
+        draftUpdatedAfterAttach = false;
         pendingPlayerSlots.Clear();
         currentAttachIndex = 0;
         currentBatchItems = 0;
@@ -178,6 +181,8 @@ class MailItems : ChatBot
         if ((state == 1 || state == 2) && title.Contains("发件草稿"))
         {
             draftId = id;
+            if (invs[id].Type == MinecraftClient.Inventory.ContainerType.Unknown)
+                invs[id].Type = MinecraftClient.Inventory.ContainerType.Generic_9x6;
             guiReadyAt = DateTime.UtcNow.AddMilliseconds(500);
             phaseDeadline = DateTime.UtcNow.AddSeconds(12);
             if (state == 2) state = 1;
@@ -187,11 +192,18 @@ class MailItems : ChatBot
     public override void OnInventoryUpdate(int id)
     {
         if (finished) return;
-        if (state == 1 && id == draftId)
+        if (id == draftId)
         {
-            var invs = GetInventories();
-            if (invs.ContainsKey(id) && invs[id].Items.ContainsKey(52))
-                guiReadyAt = DateTime.UtcNow.AddMilliseconds(350);
+            if (state == 1)
+            {
+                var invs = GetInventories();
+                if (invs.ContainsKey(id) && invs[id].Items.ContainsKey(52))
+                    guiReadyAt = DateTime.UtcNow.AddMilliseconds(350);
+            }
+            else if (state == 3 || state == 35)
+            {
+                draftUpdatedAfterAttach = true;
+            }
         }
     }
 
@@ -334,40 +346,52 @@ class MailItems : ChatBot
                 return;
             }
 
-            if (movingPhase == 0)
+            if (pendingPlayerSlots.Count == 0)
             {
-                if (pendingPlayerSlots.Count == 0 || currentAttachIndex >= AttachmentSlots.Length)
-                {
-                    state = 4;
-                    phaseDeadline = now.AddSeconds(6);
-                    nextActionAt = now.AddMilliseconds(1500);
-                    WindowAction(draftId, 52, WindowActionType.LeftClick);
-                    LogToConsole("MCC_MAIL_CLICKED_SEND batch=" + (mailBatchCount + 1) + " stacks=" + currentBatchStacks + " items=" + currentBatchItems);
-                    return;
-                }
-
-                activePlayerSlot = pendingPlayerSlots.Dequeue();
-                activeAttachSlot = FindNextEmptyAttachSlot();
-                if (activeAttachSlot < 0)
-                {
-                    state = 4;
-                    phaseDeadline = now.AddSeconds(6);
-                    nextActionAt = now.AddMilliseconds(1500);
-                    WindowAction(draftId, 52, WindowActionType.LeftClick);
-                    return;
-                }
-
-                WindowAction(draftId, activePlayerSlot, WindowActionType.LeftClick);
-                movingPhase = 1;
-                nextActionAt = now.AddMilliseconds(220);
+                // Wait briefly for server SetSlot/WindowItems confirmation, then verify real attachments!
+                state = 35;
+                nextActionAt = now.AddMilliseconds(800);
+                phaseDeadline = now.AddSeconds(6);
+                return;
             }
-            else
+
+            var invs = GetInventories();
+            if (invs.ContainsKey(draftId) && invs[draftId].Type == MinecraftClient.Inventory.ContainerType.Unknown)
+                invs[draftId].Type = MinecraftClient.Inventory.ContainerType.Generic_9x6;
+
+            activePlayerSlot = pendingPlayerSlots.Dequeue();
+            draftUpdatedAfterAttach = false;
+            bool ok = WindowAction(draftId, activePlayerSlot, WindowActionType.ShiftClick);
+            LogToConsole("MCC_MAIL_ATTACH_SHIFT slot=" + activePlayerSlot + " ok=" + ok);
+            nextActionAt = now.AddMilliseconds(400);
+            return;
+        }
+
+        if (state == 35)
+        {
+            if (now < nextActionAt) return;
+            if (draftId < 0)
             {
-                WindowAction(draftId, activeAttachSlot, WindowActionType.LeftClick);
-                currentAttachIndex++;
-                movingPhase = 0;
-                nextActionAt = now.AddMilliseconds(260);
+                Finish("MCC_MAIL_FAILED 发件草稿意外关闭");
+                return;
             }
+
+            int verifiedStacks;
+            int verifiedItems = CountAttachedItemsInDraft(out verifiedStacks);
+            LogToConsole("MCC_MAIL_ATTACH_VERIFIED stacks=" + verifiedStacks + " items=" + verifiedItems + " serverSynced=" + draftUpdatedAfterAttach);
+            if (verifiedItems <= 0)
+            {
+                CancelAndFinish("MCC_MAIL_FAILED 附件未能放入草稿(已取消避免发空邮件)");
+                return;
+            }
+
+            currentBatchStacks = verifiedStacks;
+            currentBatchItems = verifiedItems;
+            state = 4;
+            phaseDeadline = now.AddSeconds(6);
+            nextActionAt = now.AddMilliseconds(1500);
+            WindowAction(draftId, 52, WindowActionType.LeftClick);
+            LogToConsole("MCC_MAIL_CLICKED_SEND batch=" + (mailBatchCount + 1) + " stacks=" + currentBatchStacks + " items=" + currentBatchItems);
             return;
         }
 
@@ -570,6 +594,25 @@ class MailItems : ChatBot
         currentAttachIndex = 0;
         nextActionAt = DateTime.UtcNow.AddMilliseconds(250);
         phaseDeadline = DateTime.UtcNow.AddSeconds(15);
+    }
+
+    private int CountAttachedItemsInDraft(out int stacks)
+    {
+        stacks = 0;
+        int items = 0;
+        var invs = GetInventories();
+        if (!invs.ContainsKey(draftId)) return 0;
+        var c = invs[draftId];
+        for (int s = 0; s <= 44; s++)
+        {
+            if (!c.Items.ContainsKey(s)) continue;
+            var it = c.Items[s];
+            if (it == null || it.Count <= 0) continue;
+            if (!MatchesKeywords(it)) continue;
+            stacks++;
+            items += it.Count;
+        }
+        return items;
     }
 
     private int CountEmptyAttachSlots(MinecraftClient.Inventory.Container c)
