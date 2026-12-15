@@ -19,6 +19,8 @@ sealed class AccountWindow : Form
     private readonly bool autoReconnectEnabled;
     private readonly Timer startupTimer = new Timer();
     private readonly Timer reconnectTimer = new Timer();
+    private readonly Timer statusRestoreTimer = new Timer();
+    private string steadyStatus = "已登录 · 考古二区";
     private Process child;
     private string temp;
     private string control;
@@ -112,6 +114,8 @@ sealed class AccountWindow : Form
         startupTimer.Tick += delegate { HandleStartupTimeout(); };
         reconnectTimer.Interval = 1000;
         reconnectTimer.Tick += delegate { TickReconnect(); };
+        statusRestoreTimer.Interval = 8000;
+        statusRestoreTimer.Tick += delegate { RestoreSteadyStatus(); };
     }
 
     internal static bool ShouldAutoReconnect(bool autoReconnectEnabled, bool isClosing, bool isDuplicate, bool isAuthFailed)
@@ -204,7 +208,9 @@ sealed class AccountWindow : Form
     {
         if (closing || string.IsNullOrEmpty(loginPassword)) return;
         reconnectTimer.Stop();
+        statusRestoreTimer.Stop();
         reconnectAt = DateTime.MinValue;
+        steadyStatus = "已登录 · 考古二区";
         CleanupChildAndTemp();
         pendingPassword = loginPassword;
         duplicate = false;
@@ -275,6 +281,8 @@ sealed class AccountWindow : Form
                     mailing = false;
                     compressing = false;
                     startupTimer.Stop();
+                    statusRestoreTimer.Stop();
+                    steadyStatus = "已登录 · 考古二区";
                     string reason = duplicate ? "此账号已登录" :
                         startupFailure ?? (status.Text.StartsWith("登录失败") ? status.Text : "已断开");
                     disconnectReason = reason;
@@ -416,8 +424,23 @@ sealed class AccountWindow : Form
         return true;
     }
 
+    private void ScheduleStatusRestore()
+    {
+        if (closing || Ended || WaitingReconnect || !IsInTargetServer) return;
+        statusRestoreTimer.Stop();
+        statusRestoreTimer.Start();
+    }
+
+    private void RestoreSteadyStatus()
+    {
+        statusRestoreTimer.Stop();
+        if (closing || Ended || WaitingReconnect || !IsInTargetServer || mailing || compressing) return;
+        SetStatus(steadyStatus);
+    }
+
     private void SetStatus(string value, bool notifyUnchanged = false)
     {
+        statusRestoreTimer.Stop();
         if (status.Text == value && !notifyUnchanged) return;
         status.Text = value;
         if (SessionChanged != null) SessionChanged(this, EventArgs.Empty);
@@ -488,7 +511,8 @@ sealed class AccountWindow : Form
             if (line.Contains("DC_TRANSFER_CONFIRMED"))
             {
                 IsInTargetServer = true;
-                SetStatus("已登录 · 考古二区");
+                steadyStatus = "已登录 · 考古二区";
+                SetStatus(steadyStatus);
                 if (autoWalkEnabled && !walkRequested)
                 {
                     if (File.Exists(Path.Combine(temp, "ArchaeologyWalk.cs")))
@@ -512,6 +536,7 @@ sealed class AccountWindow : Form
                 int idx = line.IndexOf("MCC_ORE_DONE", StringComparison.Ordinal);
                 string summary = line.Substring(idx + "MCC_ORE_DONE".Length).Trim();
                 SetStatus(summary.Length > 0 ? "已登录 · " + summary : "已登录 · 换矿完成");
+                ScheduleStatusRestore();
                 if (autoWalkEnabled && File.Exists(Path.Combine(temp, "ArchaeologyWalk.cs")))
                 {
                     walkRequested = true;
@@ -524,6 +549,7 @@ sealed class AccountWindow : Form
                 int idx = line.IndexOf("MCC_ORE_FAILED", StringComparison.Ordinal);
                 string detail = line.Substring(idx + "MCC_ORE_FAILED".Length).Trim();
                 SetStatus(detail.Length > 0 ? "已登录 · 换矿失败(" + detail + ")" : "已登录 · 换矿失败");
+                ScheduleStatusRestore();
             }
             if (line.Contains("MCC_MAIL_STARTED"))
             {
@@ -539,16 +565,19 @@ sealed class AccountWindow : Form
                 SetStatus(m.Success
                     ? "已登录 · 已邮寄 " + m.Groups[1].Value + " 封 (" + m.Groups[2].Value + " 个)"
                     : "已登录 · 邮寄完成");
+                ScheduleStatusRestore();
             }
             if (line.Contains("MCC_MAIL_NO_ITEMS"))
             {
                 mailing = false;
                 SetStatus("已登录 · 储物空间与背包均无匹配物品");
+                ScheduleStatusRestore();
             }
             if (line.Contains("MCC_MAIL_SKIP_SELF"))
             {
                 mailing = false;
                 SetStatus("已登录 · 跳过收件人本人");
+                ScheduleStatusRestore();
             }
             if (line.Contains("MCC_MAIL_FAILED"))
             {
@@ -556,9 +585,14 @@ sealed class AccountWindow : Form
                 int idx = line.IndexOf("MCC_MAIL_FAILED", StringComparison.Ordinal);
                 string detail = line.Substring(idx + "MCC_MAIL_FAILED".Length).Trim();
                 SetStatus(detail.Length > 0 ? "已登录 · 邮寄失败(" + detail + ")" : "已登录 · 邮寄失败");
+                ScheduleStatusRestore();
             }
             if (line.Contains("MCC_AUTO_WALK_STARTED")) SetStatus("已登录 · 正在前往 48 / 70 / 102");
-            if (line.Contains("MCC_AUTO_WALK_ARRIVED")) SetStatus("已登录 · 已到达挂机点");
+            if (line.Contains("MCC_AUTO_WALK_ARRIVED"))
+            {
+                steadyStatus = "已登录 · 已到达挂机点";
+                SetStatus(steadyStatus);
+            }
             if (line.Contains("MCC_AUTO_WALK_SPECTATOR_CONTINUING")) SetStatus("已登录 · 旁观模式续走");
             if (line.Contains("MCC_AUTO_WALK_STOPPED")) SetStatus("已登录 · 自动走路已停止");
             if (line.Contains("MCC_AUTO_WALK_NO_PATH")) SetStatus("已登录 · 未找到可步行路线");
@@ -630,6 +664,8 @@ sealed class AccountWindow : Form
         closing = true;
         reconnectTimer.Stop();
         reconnectTimer.Dispose();
+        statusRestoreTimer.Stop();
+        statusRestoreTimer.Dispose();
         reconnectAt = DateTime.MinValue;
         startupTimer.Dispose();
         pendingPassword = null;
