@@ -19,7 +19,10 @@ sealed class AccountWindow : Form
     private readonly Label status = new Label();
     private readonly CheckBox autoWalk = new CheckBox();
     private readonly CheckBox autoReconnect = new CheckBox();
+    private readonly Button mailNow = WorkspaceTheme.Button("邮寄", false);
     private readonly Button reconnectNow = WorkspaceTheme.Button("立即重连", false);
+    private readonly Func<string> mailRecipientProvider;
+    private readonly Func<string> mailItemsProvider;
     private readonly Timer pulse = new Timer();
     private readonly Timer startupTimer = new Timer();
     private readonly Timer reconnectTimer = new Timer();
@@ -29,6 +32,7 @@ sealed class AccountWindow : Form
     private string control;
     private DateTime cancelUntil;
     private bool walkRequested;
+    private bool mailing;
     private string loginPassword;
     private string pendingPassword;
     private TextWriter input;
@@ -42,16 +46,20 @@ sealed class AccountWindow : Form
     private DateTime reconnectAt;
     private bool started;
     internal bool Ended { get; private set; }
+    internal bool IsInTargetServer { get; private set; }
     internal bool WaitingReconnect { get { return reconnectAt != DateTime.MinValue; } }
     internal string AccountName { get; private set; }
     internal string SessionStatus { get { return status.Text; } }
     internal event EventHandler SessionChanged;
 
-    public AccountWindow(string accountName, string password, bool walk, bool reconnect = true)
+    public AccountWindow(string accountName, string password, bool walk, bool reconnect = true,
+        Func<string> getMailRecipient = null, Func<string> getMailItems = null)
     {
         AccountName = accountName;
         loginPassword = password;
         pendingPassword = password;
+        mailRecipientProvider = getMailRecipient;
+        mailItemsProvider = getMailItems;
         Text = "MCC · " + accountName;
         Width = 940;
         Height = 680;
@@ -88,12 +96,16 @@ sealed class AccountWindow : Form
         autoReconnect.Text = "意外断开后 5 分钟自动重连";
         autoReconnect.Margin = new Padding(12, 3, 0, 0);
         autoReconnect.CheckedChanged += delegate { OnAutoReconnectChanged(); };
+        mailNow.Enabled = false;
+        mailNow.Margin = new Padding(12, 0, 0, 0);
+        mailNow.Click += delegate { TriggerSingleMailFromUi(); };
         reconnectNow.Visible = false;
         reconnectNow.Margin = new Padding(12, 0, 0, 0);
         reconnectNow.Click += delegate { ReconnectNow(); };
         controls.Controls.Add(status);
         controls.Controls.Add(autoWalk);
         controls.Controls.Add(autoReconnect);
+        controls.Controls.Add(mailNow);
         controls.Controls.Add(reconnectNow);
         layout.Controls.Add(controls, 0, 0);
         log.ReadOnly = true;
@@ -226,6 +238,9 @@ sealed class AccountWindow : Form
         authFailed = false;
         transportConnected = false;
         joined = false;
+        IsInTargetServer = false;
+        mailing = false;
+        mailNow.Enabled = false;
         walkRequested = false;
         startupFailure = null;
         disconnectReason = null;
@@ -249,6 +264,9 @@ sealed class AccountWindow : Form
                 Path.Combine(temp, "DragonCoreTransfer.cs"));
             File.Copy(Path.Combine(AppDomain.CurrentDomain.BaseDirectory, "ArchaeologyWalk.cs"),
                 Path.Combine(temp, "ArchaeologyWalk.cs"));
+            string mailScript = Path.Combine(AppDomain.CurrentDomain.BaseDirectory, "MailItems.cs");
+            if (File.Exists(mailScript))
+                File.Copy(mailScript, Path.Combine(temp, "MailItems.cs"));
             File.WriteAllText(Path.Combine(temp, "MinecraftClient.ini"), BuildConfiguration(AccountName), new UTF8Encoding(false));
             control = Path.Combine(temp, "keys.txt");
             ApplyKeys();
@@ -277,6 +295,9 @@ sealed class AccountWindow : Form
                 BeginInvoke(new Action(delegate {
                     if (!ReferenceEquals(child, process)) return;
                     pendingPassword = null;
+                    IsInTargetServer = false;
+                    mailing = false;
+                    mailNow.Enabled = false;
                     startupTimer.Stop();
                     StopMovement();
                     string reason = duplicate ? "此账号已登录" :
@@ -339,11 +360,74 @@ sealed class AccountWindow : Form
             throw new ArgumentException("无效用户名", "username");
         return "[Main.General]\nAccount = { Login = \"" + username + "\", Password = \"-\" }\n"
             + "Server = { Host = \"" + ServerHost + "\", Port = " + ServerPort + " }\n"
-            + "[Main.Advanced]\nMinecraftVersion = \"1.12.2\"\nTerrainAndMovements = false\n"
+            + "[Main.Advanced]\nMinecraftVersion = \"1.12.2\"\nTerrainAndMovements = false\nInventoryHandling = true\n"
             + "ExitOnFailure = true\nEnableSentry = false\nSessionCache = \"none\"\n"
             + "[ChatBot.ScriptScheduler]\nEnabled = true\n"
             + "[[ChatBot.ScriptScheduler.TaskList]]\nTask_Name = \"DragonCoreTransfer\"\n"
             + "Trigger_On_Login = true\nAction = \"script DragonCoreTransfer.cs\"\n";
+    }
+
+    private void TriggerSingleMailFromUi()
+    {
+        string recipient = mailRecipientProvider != null ? (mailRecipientProvider() ?? "").Trim() : "";
+        string items = mailItemsProvider != null ? (mailItemsProvider() ?? "").Trim() : "";
+        if (!AccountManager.IsValidUsername(recipient))
+        {
+            MessageBox.Show(this, "请先在主界面「运行会话」下方的收件人 ID 框中填入有效的游戏 ID。", "一键邮寄",
+                MessageBoxButtons.OK, MessageBoxIcon.Information);
+            return;
+        }
+        if (items.Length == 0) items = "红铭碎末";
+        string error;
+        if (!TriggerMail(recipient, items, out error))
+            MessageBox.Show(this, error, "一键邮寄", MessageBoxButtons.OK, MessageBoxIcon.Warning);
+    }
+
+    internal bool TriggerMail(string recipient, string itemKeywords, out string error)
+    {
+        error = null;
+        if (Ended || WaitingReconnect || child == null || child.HasExited)
+        {
+            error = "账号当前未在线。";
+            return false;
+        }
+        if (!IsInTargetServer)
+        {
+            error = "账号尚未进入考古二区。";
+            return false;
+        }
+        if (mailing)
+        {
+            error = "当前账号正在邮寄中，请稍候。";
+            return false;
+        }
+        if (string.Equals(recipient, AccountName, StringComparison.OrdinalIgnoreCase))
+        {
+            error = "不能给当前账号自己发邮件。";
+            return false;
+        }
+        if (string.IsNullOrEmpty(temp) || !File.Exists(Path.Combine(temp, "MailItems.cs")))
+        {
+            error = "缺少邮寄脚本 MailItems.cs，请检查程序目录。";
+            return false;
+        }
+
+        try
+        {
+            string payload = recipient.Trim() + "\n" + (string.IsNullOrWhiteSpace(itemKeywords) ? "红铭碎末" : itemKeywords.Trim());
+            File.WriteAllText(Path.Combine(temp, "mail-request.txt"), payload, new UTF8Encoding(false));
+        }
+        catch (IOException ex)
+        {
+            error = "写入邮寄参数失败：" + ex.Message;
+            return false;
+        }
+
+        mailing = true;
+        mailNow.Enabled = false;
+        SetStatus("已登录 · 正在邮寄给 " + recipient.Trim() + "…");
+        WriteInput("/script MailItems.cs");
+        return true;
     }
 
     private void SetStatus(string value, bool notifyUnchanged = false)
@@ -418,6 +502,8 @@ sealed class AccountWindow : Form
             if (line.Contains("DC_TRANSFER_CONFIRMED"))
             {
                 StopMovement();
+                IsInTargetServer = true;
+                mailNow.Enabled = !mailing;
                 SetStatus("已登录 · 考古二区");
                 if (autoWalk.Checked && !walkRequested)
                 {
@@ -428,6 +514,41 @@ sealed class AccountWindow : Form
                         WriteInput("/script ArchaeologyWalk.cs");
                     }
                 }
+            }
+            if (line.Contains("MCC_MAIL_STARTED"))
+            {
+                mailing = true;
+                mailNow.Enabled = false;
+                SetStatus("已登录 · 正在邮寄…");
+            }
+            if (line.Contains("MCC_MAIL_DONE"))
+            {
+                mailing = false;
+                mailNow.Enabled = IsInTargetServer;
+                var m = Regex.Match(line, @"mails=(\d+)\s+items=(\d+)");
+                SetStatus(m.Success
+                    ? "已登录 · 已邮寄 " + m.Groups[1].Value + " 封 (" + m.Groups[2].Value + " 个)"
+                    : "已登录 · 邮寄完成");
+            }
+            if (line.Contains("MCC_MAIL_NO_ITEMS"))
+            {
+                mailing = false;
+                mailNow.Enabled = IsInTargetServer;
+                SetStatus("已登录 · 背包无匹配物品");
+            }
+            if (line.Contains("MCC_MAIL_SKIP_SELF"))
+            {
+                mailing = false;
+                mailNow.Enabled = IsInTargetServer;
+                SetStatus("已登录 · 跳过收件人本人");
+            }
+            if (line.Contains("MCC_MAIL_FAILED"))
+            {
+                mailing = false;
+                mailNow.Enabled = IsInTargetServer;
+                int idx = line.IndexOf("MCC_MAIL_FAILED", StringComparison.Ordinal);
+                string detail = line.Substring(idx + "MCC_MAIL_FAILED".Length).Trim();
+                SetStatus(detail.Length > 0 ? "已登录 · 邮寄失败(" + detail + ")" : "已登录 · 邮寄失败");
             }
             if (line.Contains("MCC_AUTO_WALK_STARTED")) SetStatus("已登录 · 正在前往 48 / 70 / 102");
             if (line.Contains("MCC_AUTO_WALK_ARRIVED")) SetStatus("已登录 · 已到达挂机点");

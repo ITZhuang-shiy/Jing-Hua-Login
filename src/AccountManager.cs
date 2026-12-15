@@ -16,6 +16,8 @@ sealed class AccountManager : Form
     private readonly ImageList rowHeight = new ImageList();
     private readonly TextBox username = new TextBox();
     private readonly TextBox password = new TextBox();
+    private readonly TextBox mailRecipient = new TextBox();
+    private readonly TextBox mailItems = new TextBox();
     private readonly CheckBox autoWalk = new CheckBox();
     private readonly CheckBox autoReconnect = new CheckBox();
     private readonly CheckBox remember = new CheckBox();
@@ -27,6 +29,7 @@ sealed class AccountManager : Form
     private readonly Dictionary<string, AccountWindow> accounts =
         new Dictionary<string, AccountWindow>(StringComparer.OrdinalIgnoreCase);
     private readonly CredentialStore vault;
+    private readonly ProtectedSettingsFile mailSettingsFile;
     private Dictionary<string, string> savedAccounts = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
     private bool vaultUnavailable;
     private bool checkingUpdate;
@@ -63,6 +66,8 @@ sealed class AccountManager : Form
     internal AccountManager(CredentialStore vault)
     {
         this.vault = vault;
+        this.mailSettingsFile = new ProtectedSettingsFile(UserFile("mail-settings.dat"), "MCC.MultiAccount.MailSettings.v1");
+        LoadMailSettings();
         Text = "MCC 多账号 · 镜花水月";
         StartPosition = FormStartPosition.CenterScreen;
         Font = WorkspaceTheme.Font(10);
@@ -305,10 +310,11 @@ sealed class AccountManager : Form
 
     private Control BuildSessionsPanel()
     {
-        var panel = SurfaceTable(3);
+        var panel = SurfaceTable(4);
         panel.RowStyles.Add(new RowStyle(SizeType.Absolute, 48));
         panel.RowStyles.Add(new RowStyle(SizeType.Percent, 100));
         panel.RowStyles.Add(new RowStyle(SizeType.Absolute, 48));
+        panel.RowStyles.Add(new RowStyle(SizeType.Absolute, 76));
         var title = new Panel { Dock = DockStyle.Fill, Margin = Padding.Empty };
         title.Controls.Add(Caption("账号会话", 16, FontStyle.Bold, WorkspaceTheme.Ink));
         sessionCount.Dock = DockStyle.Right;
@@ -368,8 +374,108 @@ sealed class AccountManager : Form
         actions.Controls.Add(show);
         actions.Controls.Add(logout);
         panel.Controls.Add(actions, 0, 2);
+
+        var mailBar = new TableLayoutPanel { Dock = DockStyle.Fill, ColumnCount = 3, RowCount = 2, Margin = new Padding(0, 6, 0, 0) };
+        mailBar.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 42));
+        mailBar.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 58));
+        mailBar.ColumnStyles.Add(new ColumnStyle(SizeType.AutoSize));
+        mailBar.RowStyles.Add(new RowStyle(SizeType.Absolute, 22));
+        mailBar.RowStyles.Add(new RowStyle(SizeType.Absolute, 44));
+        mailBar.Controls.Add(Caption("收件人 ID（游戏内邮箱）", 9, FontStyle.Regular, WorkspaceTheme.Muted), 0, 0);
+        mailBar.Controls.Add(Caption("邮寄物品（多个用逗号分隔）", 9, FontStyle.Regular, WorkspaceTheme.Muted), 1, 0);
+        mailRecipient.AccessibleName = "收件人ID";
+        var recipientInput = WorkspaceTheme.Input(mailRecipient);
+        recipientInput.Margin = new Padding(0, 2, 10, 0);
+        mailBar.Controls.Add(recipientInput, 0, 1);
+        mailItems.AccessibleName = "邮寄物品名称";
+        if (string.IsNullOrWhiteSpace(mailItems.Text)) mailItems.Text = "红铭碎末";
+        var itemsInput = WorkspaceTheme.Input(mailItems);
+        itemsInput.Margin = new Padding(0, 2, 10, 0);
+        mailBar.Controls.Add(itemsInput, 1, 1);
+        var mailAll = WorkspaceTheme.Button("一键邮寄", true);
+        mailAll.Margin = new Padding(0, 3, 0, 0);
+        mailAll.Click += delegate { MailAllAccounts(); };
+        mailBar.Controls.Add(mailAll, 2, 1);
+        panel.Controls.Add(mailBar, 0, 3);
+
         RefreshSessions();
         return WorkspaceTheme.Card(panel);
+    }
+
+    private void LoadMailSettings()
+    {
+        mailItems.Text = "红铭碎末";
+        try
+        {
+            mailSettingsFile.Read(delegate(BinaryReader reader) {
+                if (reader.ReadInt32() != 1) throw new InvalidDataException();
+                mailRecipient.Text = reader.ReadString();
+                string savedItems = reader.ReadString();
+                if (!string.IsNullOrWhiteSpace(savedItems)) mailItems.Text = savedItems;
+            });
+        }
+        catch { }
+    }
+
+    private void SaveMailSettings(string recipient, string items)
+    {
+        try
+        {
+            mailSettingsFile.Write(delegate(BinaryWriter writer) {
+                writer.Write(1);
+                writer.Write(recipient ?? "");
+                writer.Write(items ?? "红铭碎末");
+            });
+        }
+        catch { }
+    }
+
+    private void MailAllAccounts()
+    {
+        string recipient = mailRecipient.Text.Trim();
+        if (!IsValidUsername(recipient))
+        {
+            ShowFeedback("请输入有效的收件人游戏 ID（英文字母、数字或下划线）。", true);
+            mailRecipient.Focus();
+            return;
+        }
+        string items = mailItems.Text.Trim();
+        if (items.Length == 0)
+        {
+            items = "红铭碎末";
+            mailItems.Text = items;
+        }
+        SaveMailSettings(recipient, items);
+
+        int triggered = 0;
+        int selfSkipped = 0;
+        int notReady = 0;
+        foreach (var window in new List<AccountWindow>(accounts.Values))
+        {
+            if (window.Ended || window.WaitingReconnect || !window.IsInTargetServer)
+            {
+                notReady++;
+                continue;
+            }
+            if (string.Equals(window.AccountName, recipient, StringComparison.OrdinalIgnoreCase))
+            {
+                selfSkipped++;
+                continue;
+            }
+            string err;
+            if (window.TriggerMail(recipient, items, out err)) triggered++;
+            else notReady++;
+        }
+
+        if (triggered == 0)
+        {
+            ShowFeedback("没有可邮寄的在线考古二区账号（需先进入考古二区且不能寄给收件人本人）。", true);
+            return;
+        }
+        string msg = "已触发 " + triggered + " 个账号向 " + recipient + " 邮寄「" + items + "」";
+        if (selfSkipped > 0) msg += "（跳过收件人本人）";
+        if (notReady > 0) msg += "，" + notReady + " 个账号未就绪已跳过";
+        ShowFeedback(msg + "。", false);
     }
 
     private static TableLayoutPanel SurfaceTable(int rows)
@@ -556,7 +662,9 @@ sealed class AccountManager : Form
             existing.Close();
         }
         string pendingSave = saveOnSuccess ? secret : null;
-        var window = new AccountWindow(name, secret, autoWalk.Checked, autoReconnect.Checked);
+        var window = new AccountWindow(name, secret, autoWalk.Checked, autoReconnect.Checked,
+            delegate { return mailRecipient.Text.Trim(); },
+            delegate { return mailItems.Text.Trim(); });
         var item = new ListViewItem(new[] { name, window.SessionStatus }) { Tag = window };
         item.ToolTipText = window.SessionStatus;
         accounts.Add(name, window);
