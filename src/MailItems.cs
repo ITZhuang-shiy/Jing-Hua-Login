@@ -4,22 +4,44 @@ MCC.LoadBot(new MailItems());
 
 class MailItems : ChatBot
 {
+    private const string Channel = "dragoncore:main";
     private const string RequestFile = "mail-request.txt";
     private const int MaxAttachmentsPerMail = 6;
-    private const int MaxBatches = 10;
+    private const int MaxMailBatches = 15;
+    private const int MaxStoragePasses = 5;
+    private const int MaxWithdrawClicksPerPass = 18;
+    private const int MaxStoragePages = 20;
     private static readonly int[] AttachmentSlots = new[] { 10, 11, 12, 13, 14, 15 };
 
     private string recipient = "";
     private string[] keywords = new string[0];
 
-    private int state; // 0=open draft, 1=wait draft ready, 2=wait recipient chat, 3=moving items, 4=wait send finish, 5=next batch delay
+    // States:
+    // 10 = opening 储物空间 (仓库)
+    // 11 = scanning / withdrawing from 储物空间
+    // 12 = brief delay after closing 储物空间 before opening 发件草稿
+    // 1  = waiting for 发件草稿 to open & load
+    // 2  = waiting for recipient chat input
+    // 3  = moving items from backpack (54..89) to attachment slots (10..15)
+    // 4  = waiting for send confirmation
+    // 5  = brief delay before next mail batch
+    private int state;
+    private int storageId = -1;
+    private int storageOpenAttempts;
+    private int storagePage = 1;
+    private int storagePasses;
+    private int withdrawClicksThisPass;
+    private int withdrawnTotalClicks;
+    private bool storageMayHaveMore;
+    private bool storageBusyRetry;
+
     private int draftId = -1;
-    private int batchCount;
+    private int mailBatchCount;
     private int totalMails;
     private int totalItems;
     private int currentBatchItems;
     private int currentBatchStacks;
-    private bool moreBatchesNeeded;
+    private bool moreBatchesInBackpack;
 
     private readonly Queue<int> pendingPlayerSlots = new Queue<int>();
     private int currentAttachIndex;
@@ -29,7 +51,7 @@ class MailItems : ChatBot
 
     private DateTime nextActionAt;
     private DateTime phaseDeadline;
-    private DateTime draftReadyAt;
+    private DateTime guiReadyAt;
     private bool finished;
     private bool draftClosedAfterSend;
     private bool sendConfirmedByChat;
@@ -72,21 +94,56 @@ class MailItems : ChatBot
         if (kwList.Count == 0) kwList.Add("红铭碎末");
         keywords = kwList.ToArray();
 
+        RegisterPluginChannel(Channel);
         LogToConsole("MCC_MAIL_STARTED target=" + recipient + " items=" + string.Join(",", keywords));
-        OpenDraft();
+        BeginStoragePass();
+    }
+
+    private void BeginStoragePass()
+    {
+        storagePasses++;
+        storageId = -1;
+        storageOpenAttempts = 0;
+        storagePage = 1;
+        withdrawClicksThisPass = 0;
+        storageMayHaveMore = false;
+        storageBusyRetry = false;
+        guiReadyAt = default(DateTime);
+        state = 10;
+        LogToConsole("MCC_MAIL_WITHDRAWING pass=" + storagePasses);
+        TryOpenStorage();
+    }
+
+    private void TryOpenStorage()
+    {
+        storageOpenAttempts++;
+        SendDcCustom("仓库");
+        nextActionAt = DateTime.UtcNow.AddMilliseconds(2400);
+        phaseDeadline = DateTime.UtcNow.AddSeconds(12);
+    }
+
+    private void TransitionToMailDraft()
+    {
+        if (storageId >= 0)
+        {
+            try { CloseInventory(storageId); } catch { }
+            storageId = -1;
+        }
+        state = 12;
+        nextActionAt = DateTime.UtcNow.AddMilliseconds(500);
     }
 
     private void OpenDraft()
     {
         draftId = -1;
-        draftReadyAt = default(DateTime);
+        guiReadyAt = default(DateTime);
         draftClosedAfterSend = false;
         sendConfirmedByChat = false;
         pendingPlayerSlots.Clear();
         currentAttachIndex = 0;
         currentBatchItems = 0;
         currentBatchStacks = 0;
-        moreBatchesNeeded = false;
+        moreBatchesInBackpack = false;
         movingPhase = 0;
 
         state = 1;
@@ -99,12 +156,29 @@ class MailItems : ChatBot
         if (finished) return;
         var invs = GetInventories();
         if (!invs.ContainsKey(id)) return;
-        var c = invs[id];
-        string title = StripColor(c.Title ?? "");
-        if (title.Contains("发件草稿"))
+        string title = StripColor(invs[id].Title ?? "");
+
+        if ((state == 10 || state == 11) && title.Contains("储物空间"))
+        {
+            storageId = id;
+            state = 11;
+            if (invs[id].Type == MinecraftClient.Inventory.ContainerType.Unknown)
+                invs[id].Type = MinecraftClient.Inventory.ContainerType.Generic_9x6;
+            guiReadyAt = DateTime.UtcNow.AddMilliseconds(600);
+            phaseDeadline = DateTime.UtcNow.AddSeconds(20);
+            var m = System.Text.RegularExpressions.Regex.Match(title, @"\((\d+)/(\d+)\)");
+            if (m.Success)
+            {
+                int p;
+                if (int.TryParse(m.Groups[1].Value, out p)) storagePage = p;
+            }
+            return;
+        }
+
+        if ((state == 1 || state == 2) && title.Contains("发件草稿"))
         {
             draftId = id;
-            draftReadyAt = DateTime.UtcNow.AddMilliseconds(500);
+            guiReadyAt = DateTime.UtcNow.AddMilliseconds(500);
             phaseDeadline = DateTime.UtcNow.AddSeconds(12);
             if (state == 2) state = 1;
         }
@@ -112,18 +186,20 @@ class MailItems : ChatBot
 
     public override void OnInventoryUpdate(int id)
     {
-        if (finished || id != draftId) return;
-        if (state == 1)
+        if (finished) return;
+        if (state == 1 && id == draftId)
         {
             var invs = GetInventories();
             if (invs.ContainsKey(id) && invs[id].Items.ContainsKey(52))
-                draftReadyAt = DateTime.UtcNow.AddMilliseconds(350);
+                guiReadyAt = DateTime.UtcNow.AddMilliseconds(350);
         }
     }
 
     public override void OnInventoryClose(int id)
     {
         if (finished) return;
+        if (id == storageId)
+            storageId = -1;
         if (id == draftId)
         {
             if (state == 4) draftClosedAfterSend = true;
@@ -137,23 +213,31 @@ class MailItems : ChatBot
         string msg = StripColor(GetVerbatim(text)).Trim();
         if (string.IsNullOrEmpty(msg)) return;
 
+        if (state == 10 && (msg.Contains("正在加载数据") || msg.Contains("太快了") || msg.Contains("请稍等")))
+        {
+            storageBusyRetry = true;
+            return;
+        }
+
         if (state == 4 && (msg.Contains("发送成功") || msg.Contains("邮件已发送") || msg.Contains("邮寄成功") || msg.Contains("已发送给")))
         {
             sendConfirmedByChat = true;
             return;
         }
 
-        if (msg.Contains("未知的指令") || msg.Contains("没有权限") || msg.Contains("do not have permission"))
+        if (state >= 1 && state <= 5)
         {
-            CancelAndFinish("MCC_MAIL_FAILED 无法执行邮寄指令");
-            return;
-        }
-
-        if (msg.Contains("玩家不存在") || msg.Contains("未找到玩家") || msg.Contains("不能给自己") ||
-            msg.Contains("余额不足") || msg.Contains("金币不足") || msg.Contains("无法发送") ||
-            msg.Contains("今日寄件已达上限") || msg.Contains("收件箱已满"))
-        {
-            CancelAndFinish("MCC_MAIL_FAILED " + msg);
+            if (msg.Contains("未知的指令") || msg.Contains("没有权限") || msg.Contains("do not have permission"))
+            {
+                CancelAndFinish("MCC_MAIL_FAILED 无法执行邮寄指令");
+                return;
+            }
+            if (msg.Contains("玩家不存在") || msg.Contains("未找到玩家") || msg.Contains("不能给自己") ||
+                msg.Contains("余额不足") || msg.Contains("金币不足") || msg.Contains("无法发送") ||
+                msg.Contains("今日寄件已达上限") || msg.Contains("收件箱已满"))
+            {
+                CancelAndFinish("MCC_MAIL_FAILED " + msg);
+            }
         }
     }
 
@@ -162,6 +246,50 @@ class MailItems : ChatBot
         if (finished) return;
         DateTime now = DateTime.UtcNow;
 
+        if (state == 10)
+        {
+            if (now >= nextActionAt)
+            {
+                if (storageOpenAttempts < 4)
+                {
+                    TryOpenStorage();
+                }
+                else
+                {
+                    // Could not open 储物空间; still attempt mailing any items already in backpack.
+                    LogToConsole("MCC_MAIL_STORAGE_SKIP");
+                    TransitionToMailDraft();
+                }
+            }
+            return;
+        }
+
+        if (state == 11)
+        {
+            if (now > phaseDeadline)
+            {
+                TransitionToMailDraft();
+                return;
+            }
+            if (storageId < 0)
+            {
+                TransitionToMailDraft();
+                return;
+            }
+            if (guiReadyAt != default(DateTime) && now >= guiReadyAt)
+            {
+                StepStorageWithdraw();
+            }
+            return;
+        }
+
+        if (state == 12)
+        {
+            if (now >= nextActionAt)
+                OpenDraft();
+            return;
+        }
+
         if (state == 1)
         {
             if (now > phaseDeadline)
@@ -169,7 +297,7 @@ class MailItems : ChatBot
                 CancelAndFinish("MCC_MAIL_FAILED 打开发件草稿超时");
                 return;
             }
-            if (draftId >= 0 && draftReadyAt != default(DateTime) && now >= draftReadyAt)
+            if (draftId >= 0 && guiReadyAt != default(DateTime) && now >= guiReadyAt)
             {
                 InspectDraftAndStartBatch();
             }
@@ -210,12 +338,11 @@ class MailItems : ChatBot
             {
                 if (pendingPlayerSlots.Count == 0 || currentAttachIndex >= AttachmentSlots.Length)
                 {
-                    // All attachments for this batch placed; click slot 52 to send!
                     state = 4;
                     phaseDeadline = now.AddSeconds(6);
                     nextActionAt = now.AddMilliseconds(1500);
                     WindowAction(draftId, 52, WindowActionType.LeftClick);
-                    LogToConsole("MCC_MAIL_CLICKED_SEND batch=" + (batchCount + 1) + " stacks=" + currentBatchStacks + " items=" + currentBatchItems);
+                    LogToConsole("MCC_MAIL_CLICKED_SEND batch=" + (mailBatchCount + 1) + " stacks=" + currentBatchStacks + " items=" + currentBatchItems);
                     return;
                 }
 
@@ -248,15 +375,20 @@ class MailItems : ChatBot
         {
             if (draftClosedAfterSend || sendConfirmedByChat || now >= nextActionAt)
             {
-                batchCount++;
+                mailBatchCount++;
                 totalMails++;
                 totalItems += currentBatchItems;
                 LogToConsole("MCC_MAIL_BATCH_SENT mails=" + totalMails + " items=" + totalItems);
 
-                if (moreBatchesNeeded && batchCount < MaxBatches)
+                if (moreBatchesInBackpack && mailBatchCount < MaxMailBatches)
                 {
                     state = 5;
                     nextActionAt = now.AddMilliseconds(900);
+                }
+                else if (storageMayHaveMore && storagePasses < MaxStoragePasses && mailBatchCount < MaxMailBatches)
+                {
+                    state = 5;
+                    nextActionAt = now.AddMilliseconds(1100);
                 }
                 else
                 {
@@ -274,8 +406,97 @@ class MailItems : ChatBot
         if (state == 5)
         {
             if (now >= nextActionAt)
-                OpenDraft();
+            {
+                if (moreBatchesInBackpack) OpenDraft();
+                else BeginStoragePass();
+            }
         }
+    }
+
+    private void StepStorageWithdraw()
+    {
+        var invs = GetInventories();
+        if (!invs.ContainsKey(storageId))
+        {
+            TransitionToMailDraft();
+            return;
+        }
+
+        var c = invs[storageId];
+        if (c.Type == MinecraftClient.Inventory.ContainerType.Unknown)
+            c.Type = MinecraftClient.Inventory.ContainerType.Generic_9x6;
+
+        int matchSlot = -1;
+        int occupiedOnPage = 0;
+        for (int s = 0; s < 45; s++)
+        {
+            if (!c.Items.ContainsKey(s)) continue;
+            var it = c.Items[s];
+            if (it == null || it.Count <= 0) continue;
+            occupiedOnPage++;
+            if (matchSlot < 0 && MatchesKeywords(it))
+                matchSlot = s;
+        }
+
+        if (matchSlot >= 0)
+        {
+            int emptyBackpackSlots = CountEmptyBackpackSlots(c);
+            bool hasPartialStack = HasPartialMatchingStackInBackpack(c, c.Items[matchSlot]);
+            if (withdrawClicksThisPass >= MaxWithdrawClicksPerPass || (emptyBackpackSlots == 0 && !hasPartialStack))
+            {
+                storageMayHaveMore = true;
+                LogToConsole("MCC_MAIL_STORAGE_PAUSED clicks=" + withdrawClicksThisPass + " emptySlots=" + emptyBackpackSlots);
+                TransitionToMailDraft();
+                return;
+            }
+
+            withdrawClicksThisPass++;
+            withdrawnTotalClicks++;
+            WindowAction(storageId, matchSlot, WindowActionType.ShiftClick);
+            LogToConsole("MCC_MAIL_WITHDRAW_CLICK page=" + storagePage + " slot=" + matchSlot + " totalClicks=" + withdrawnTotalClicks);
+            guiReadyAt = DateTime.UtcNow.AddMilliseconds(480);
+            phaseDeadline = DateTime.UtcNow.AddSeconds(15);
+            return;
+        }
+
+        // No match on current page; turn to next page only if this page is full and next-page arrow exists.
+        if (occupiedOnPage >= 45 && storagePage < MaxStoragePages &&
+            c.Items.ContainsKey(53) && c.Items[53] != null &&
+            StripColor(c.Items[53].DisplayName ?? "").Contains("下一页"))
+        {
+            storagePage++;
+            WindowAction(storageId, 53, WindowActionType.LeftClick);
+            guiReadyAt = DateTime.UtcNow.AddMilliseconds(650);
+            phaseDeadline = DateTime.UtcNow.AddSeconds(15);
+            return;
+        }
+
+        TransitionToMailDraft();
+    }
+
+    private static int CountEmptyBackpackSlots(MinecraftClient.Inventory.Container c)
+    {
+        int empty = 0;
+        for (int s = 54; s <= 89; s++)
+        {
+            if (!c.Items.ContainsKey(s) || c.Items[s] == null || c.Items[s].Count <= 0)
+                empty++;
+        }
+        return empty;
+    }
+
+    private static bool HasPartialMatchingStackInBackpack(MinecraftClient.Inventory.Container c, MinecraftClient.Inventory.Item target)
+    {
+        string targetName = StripColor(target.DisplayName ?? "");
+        for (int s = 54; s <= 89; s++)
+        {
+            if (!c.Items.ContainsKey(s)) continue;
+            var it = c.Items[s];
+            if (it == null || it.Count <= 0 || it.Count >= 64) continue;
+            if (it.Type == target.Type && string.Equals(StripColor(it.DisplayName ?? ""), targetName, StringComparison.Ordinal))
+                return true;
+        }
+        return false;
     }
 
     private void InspectDraftAndStartBatch()
@@ -288,7 +509,6 @@ class MailItems : ChatBot
         }
 
         var c = invs[draftId];
-        // Verify recipient is set on slot 45; if not, click slot 45 and enter via chat.
         if (c.Items.ContainsKey(45) && c.Items[45] != null)
         {
             string s45 = StripColor(c.Items[45].DisplayName ?? "");
@@ -334,7 +554,7 @@ class MailItems : ChatBot
             return;
         }
 
-        moreBatchesNeeded = matchedSlots.Count > take;
+        moreBatchesInBackpack = matchedSlots.Count > take;
         currentBatchStacks = take;
         currentBatchItems = 0;
         pendingPlayerSlots.Clear();
@@ -389,6 +609,17 @@ class MailItems : ChatBot
         return false;
     }
 
+    private void SendDcCustom(string name)
+    {
+        byte[] b = Encoding.UTF8.GetBytes(name);
+        byte[] req = new byte[10 + b.Length];
+        req[0] = 0x40;
+        req[4] = 0x05;
+        req[5] = (byte)b.Length;
+        Buffer.BlockCopy(b, 0, req, 6, b.Length);
+        SendPluginChannelMessage(Channel, req, true);
+    }
+
     private static string StripColor(string value)
     {
         if (string.IsNullOrEmpty(value)) return "";
@@ -397,6 +628,10 @@ class MailItems : ChatBot
 
     private void CancelAndFinish(string result)
     {
+        if (storageId >= 0)
+        {
+            try { CloseInventory(storageId); } catch { }
+        }
         if (draftId >= 0)
         {
             try { WindowAction(draftId, 53, WindowActionType.LeftClick); }

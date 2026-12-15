@@ -606,6 +606,8 @@ sealed class AccountWindow : Form
                 UpdateActionButtons();
                 SetStatus("已登录 · 正在邮寄…");
             }
+            if (line.Contains("MCC_MAIL_WITHDRAWING"))
+                SetStatus("已登录 · 正在从储物空间取出物品…");
             if (line.Contains("MCC_MAIL_DONE"))
             {
                 mailing = false;
@@ -619,7 +621,7 @@ sealed class AccountWindow : Form
             {
                 mailing = false;
                 UpdateActionButtons();
-                SetStatus("已登录 · 背包无匹配物品");
+                SetStatus("已登录 · 储物空间与背包均无匹配物品");
             }
             if (line.Contains("MCC_MAIL_SKIP_SELF"))
             {
