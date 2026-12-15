@@ -19,6 +19,7 @@ sealed class AccountWindow : Form
     private readonly Label status = new Label();
     private readonly CheckBox autoWalk = new CheckBox();
     private readonly CheckBox autoReconnect = new CheckBox();
+    private readonly Button compressNow = WorkspaceTheme.Button("换矿", false);
     private readonly Button mailNow = WorkspaceTheme.Button("邮寄", false);
     private readonly Button reconnectNow = WorkspaceTheme.Button("立即重连", false);
     private readonly Func<string> mailRecipientProvider;
@@ -33,6 +34,7 @@ sealed class AccountWindow : Form
     private DateTime cancelUntil;
     private bool walkRequested;
     private bool mailing;
+    private bool compressing;
     private string loginPassword;
     private string pendingPassword;
     private TextWriter input;
@@ -96,15 +98,19 @@ sealed class AccountWindow : Form
         autoReconnect.Text = "意外断开后 5 分钟自动重连";
         autoReconnect.Margin = new Padding(12, 3, 0, 0);
         autoReconnect.CheckedChanged += delegate { OnAutoReconnectChanged(); };
+        compressNow.Enabled = false;
+        compressNow.Margin = new Padding(12, 0, 0, 0);
+        compressNow.Click += delegate { TriggerSingleCompressFromUi(); };
         mailNow.Enabled = false;
-        mailNow.Margin = new Padding(12, 0, 0, 0);
+        mailNow.Margin = new Padding(8, 0, 0, 0);
         mailNow.Click += delegate { TriggerSingleMailFromUi(); };
         reconnectNow.Visible = false;
-        reconnectNow.Margin = new Padding(12, 0, 0, 0);
+        reconnectNow.Margin = new Padding(8, 0, 0, 0);
         reconnectNow.Click += delegate { ReconnectNow(); };
         controls.Controls.Add(status);
         controls.Controls.Add(autoWalk);
         controls.Controls.Add(autoReconnect);
+        controls.Controls.Add(compressNow);
         controls.Controls.Add(mailNow);
         controls.Controls.Add(reconnectNow);
         layout.Controls.Add(controls, 0, 0);
@@ -240,7 +246,8 @@ sealed class AccountWindow : Form
         joined = false;
         IsInTargetServer = false;
         mailing = false;
-        mailNow.Enabled = false;
+        compressing = false;
+        UpdateActionButtons();
         walkRequested = false;
         startupFailure = null;
         disconnectReason = null;
@@ -267,6 +274,9 @@ sealed class AccountWindow : Form
             string mailScript = Path.Combine(AppDomain.CurrentDomain.BaseDirectory, "MailItems.cs");
             if (File.Exists(mailScript))
                 File.Copy(mailScript, Path.Combine(temp, "MailItems.cs"));
+            string compressScript = Path.Combine(AppDomain.CurrentDomain.BaseDirectory, "CompressOre.cs");
+            if (File.Exists(compressScript))
+                File.Copy(compressScript, Path.Combine(temp, "CompressOre.cs"));
             File.WriteAllText(Path.Combine(temp, "MinecraftClient.ini"), BuildConfiguration(AccountName), new UTF8Encoding(false));
             control = Path.Combine(temp, "keys.txt");
             ApplyKeys();
@@ -297,7 +307,8 @@ sealed class AccountWindow : Form
                     pendingPassword = null;
                     IsInTargetServer = false;
                     mailing = false;
-                    mailNow.Enabled = false;
+                    compressing = false;
+                    UpdateActionButtons();
                     startupTimer.Stop();
                     StopMovement();
                     string reason = duplicate ? "此账号已登录" :
@@ -360,11 +371,56 @@ sealed class AccountWindow : Form
             throw new ArgumentException("无效用户名", "username");
         return "[Main.General]\nAccount = { Login = \"" + username + "\", Password = \"-\" }\n"
             + "Server = { Host = \"" + ServerHost + "\", Port = " + ServerPort + " }\n"
-            + "[Main.Advanced]\nMinecraftVersion = \"1.12.2\"\nTerrainAndMovements = false\nInventoryHandling = true\n"
+            + "[Main.Advanced]\nMinecraftVersion = \"1.12.2\"\nTerrainAndMovements = false\nInventoryHandling = true\nEntityHandling = true\n"
             + "ExitOnFailure = true\nEnableSentry = false\nSessionCache = \"none\"\n"
             + "[ChatBot.ScriptScheduler]\nEnabled = true\n"
             + "[[ChatBot.ScriptScheduler.TaskList]]\nTask_Name = \"DragonCoreTransfer\"\n"
             + "Trigger_On_Login = true\nAction = \"script DragonCoreTransfer.cs\"\n";
+    }
+
+    private void UpdateActionButtons()
+    {
+        bool ready = IsInTargetServer && !Ended && !WaitingReconnect && !mailing && !compressing;
+        mailNow.Enabled = ready;
+        compressNow.Enabled = ready;
+    }
+
+    private void TriggerSingleCompressFromUi()
+    {
+        string error;
+        if (!TriggerCompressOre(out error))
+            MessageBox.Show(this, error, "一键换矿", MessageBoxButtons.OK, MessageBoxIcon.Warning);
+    }
+
+    internal bool TriggerCompressOre(out string error)
+    {
+        error = null;
+        if (Ended || WaitingReconnect || child == null || child.HasExited)
+        {
+            error = "账号当前未在线。";
+            return false;
+        }
+        if (!IsInTargetServer)
+        {
+            error = "账号尚未进入考古二区。";
+            return false;
+        }
+        if (compressing || mailing)
+        {
+            error = "当前账号正在执行换矿或邮寄，请稍候。";
+            return false;
+        }
+        if (string.IsNullOrEmpty(temp) || !File.Exists(Path.Combine(temp, "CompressOre.cs")))
+        {
+            error = "缺少换矿脚本 CompressOre.cs，请检查程序目录。";
+            return false;
+        }
+
+        compressing = true;
+        UpdateActionButtons();
+        SetStatus("已登录 · 正在回城换矿…");
+        WriteInput("/script CompressOre.cs");
+        return true;
     }
 
     private void TriggerSingleMailFromUi()
@@ -396,9 +452,9 @@ sealed class AccountWindow : Form
             error = "账号尚未进入考古二区。";
             return false;
         }
-        if (mailing)
+        if (mailing || compressing)
         {
-            error = "当前账号正在邮寄中，请稍候。";
+            error = "当前账号正在执行邮寄或换矿，请稍候。";
             return false;
         }
         if (string.Equals(recipient, AccountName, StringComparison.OrdinalIgnoreCase))
@@ -424,7 +480,7 @@ sealed class AccountWindow : Form
         }
 
         mailing = true;
-        mailNow.Enabled = false;
+        UpdateActionButtons();
         SetStatus("已登录 · 正在邮寄给 " + recipient.Trim() + "…");
         WriteInput("/script MailItems.cs");
         return true;
@@ -503,7 +559,7 @@ sealed class AccountWindow : Form
             {
                 StopMovement();
                 IsInTargetServer = true;
-                mailNow.Enabled = !mailing;
+                UpdateActionButtons();
                 SetStatus("已登录 · 考古二区");
                 if (autoWalk.Checked && !walkRequested)
                 {
@@ -515,16 +571,45 @@ sealed class AccountWindow : Form
                     }
                 }
             }
+            if (line.Contains("MCC_ORE_STARTED") || line.Contains("MCC_ORE_RETURNING_SPAWN"))
+            {
+                compressing = true;
+                UpdateActionButtons();
+                SetStatus("已登录 · 正在回城换矿…");
+            }
+            if (line.Contains("MCC_ORE_WALKING_NPC")) SetStatus("已登录 · 正在前往压缩NPC…");
+            if (line.Contains("MCC_ORE_EXCHANGE_CLICKED")) SetStatus("已登录 · 正在智能兑换红铭碎末…");
+            if (line.Contains("MCC_ORE_DONE"))
+            {
+                compressing = false;
+                UpdateActionButtons();
+                int idx = line.IndexOf("MCC_ORE_DONE", StringComparison.Ordinal);
+                string summary = line.Substring(idx + "MCC_ORE_DONE".Length).Trim();
+                SetStatus(summary.Length > 0 ? "已登录 · " + summary : "已登录 · 换矿完成");
+                if (autoWalk.Checked && File.Exists(Path.Combine(temp, "ArchaeologyWalk.cs")))
+                {
+                    walkRequested = true;
+                    WriteInput("/script ArchaeologyWalk.cs");
+                }
+            }
+            if (line.Contains("MCC_ORE_FAILED"))
+            {
+                compressing = false;
+                UpdateActionButtons();
+                int idx = line.IndexOf("MCC_ORE_FAILED", StringComparison.Ordinal);
+                string detail = line.Substring(idx + "MCC_ORE_FAILED".Length).Trim();
+                SetStatus(detail.Length > 0 ? "已登录 · 换矿失败(" + detail + ")" : "已登录 · 换矿失败");
+            }
             if (line.Contains("MCC_MAIL_STARTED"))
             {
                 mailing = true;
-                mailNow.Enabled = false;
+                UpdateActionButtons();
                 SetStatus("已登录 · 正在邮寄…");
             }
             if (line.Contains("MCC_MAIL_DONE"))
             {
                 mailing = false;
-                mailNow.Enabled = IsInTargetServer;
+                UpdateActionButtons();
                 var m = Regex.Match(line, @"mails=(\d+)\s+items=(\d+)");
                 SetStatus(m.Success
                     ? "已登录 · 已邮寄 " + m.Groups[1].Value + " 封 (" + m.Groups[2].Value + " 个)"
@@ -533,19 +618,19 @@ sealed class AccountWindow : Form
             if (line.Contains("MCC_MAIL_NO_ITEMS"))
             {
                 mailing = false;
-                mailNow.Enabled = IsInTargetServer;
+                UpdateActionButtons();
                 SetStatus("已登录 · 背包无匹配物品");
             }
             if (line.Contains("MCC_MAIL_SKIP_SELF"))
             {
                 mailing = false;
-                mailNow.Enabled = IsInTargetServer;
+                UpdateActionButtons();
                 SetStatus("已登录 · 跳过收件人本人");
             }
             if (line.Contains("MCC_MAIL_FAILED"))
             {
                 mailing = false;
-                mailNow.Enabled = IsInTargetServer;
+                UpdateActionButtons();
                 int idx = line.IndexOf("MCC_MAIL_FAILED", StringComparison.Ordinal);
                 string detail = line.Substring(idx + "MCC_MAIL_FAILED".Length).Trim();
                 SetStatus(detail.Length > 0 ? "已登录 · 邮寄失败(" + detail + ")" : "已登录 · 邮寄失败");

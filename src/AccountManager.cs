@@ -367,12 +367,15 @@ sealed class AccountManager : Form
         var actions = new FlowLayoutPanel { Dock = DockStyle.Fill, AutoSize = true, Margin = new Padding(0, 8, 0, 0), WrapContents = false };
         var show = WorkspaceTheme.Button("打开会话", false);
         var logout = WorkspaceTheme.Button("退出账号", false);
+        var compressAll = WorkspaceTheme.Button("一键换矿", true);
         show.Enabled = logout.Enabled = false;
         sessions.SelectedIndexChanged += delegate { show.Enabled = logout.Enabled = sessions.SelectedItems.Count != 0; };
         show.Click += delegate { ShowSelected(); };
         logout.Click += delegate { var selected = SelectedAccount(); if (selected != null) selected.Close(); };
+        compressAll.Click += delegate { CompressOreAllAccounts(); };
         actions.Controls.Add(show);
         actions.Controls.Add(logout);
+        actions.Controls.Add(compressAll);
         panel.Controls.Add(actions, 0, 2);
 
         var mailBar = new TableLayoutPanel { Dock = DockStyle.Fill, ColumnCount = 3, RowCount = 2, Margin = new Padding(0, 6, 0, 0) };
@@ -428,6 +431,32 @@ sealed class AccountManager : Form
             });
         }
         catch { }
+    }
+
+    private void CompressOreAllAccounts()
+    {
+        int triggered = 0;
+        int notReady = 0;
+        foreach (var window in new List<AccountWindow>(accounts.Values))
+        {
+            if (window.Ended || window.WaitingReconnect || !window.IsInTargetServer)
+            {
+                notReady++;
+                continue;
+            }
+            string err;
+            if (window.TriggerCompressOre(out err)) triggered++;
+            else notReady++;
+        }
+
+        if (triggered == 0)
+        {
+            ShowFeedback("没有可执行换矿的在线考古二区账号（需先进入考古二区）。", true);
+            return;
+        }
+        string msg = "已触发 " + triggered + " 个账号回城并智能兑换「红铭碎末」";
+        if (notReady > 0) msg += "，" + notReady + " 个账号未就绪已跳过";
+        ShowFeedback(msg + "。", false);
     }
 
     private void MailAllAccounts()

@@ -65,7 +65,7 @@ try {
     # 3. 生成轻量增量更新包（仅含启动器与脚本，几十 KB，供老用户秒级自动更新）
     $updateZip = Join-Path $outputsRoot "MCC-Multi-Update-v$Version.zip"
     if (Test-Path $updateZip) { Remove-Item $updateZip -Force }
-    foreach ($name in @("DragonCoreTransfer.cs", "ArchaeologyWalk.cs", "MailItems.cs", "使用说明.txt")) {
+    foreach ($name in @("DragonCoreTransfer.cs", "ArchaeologyWalk.cs", "MailItems.cs", "CompressOre.cs", "使用说明.txt")) {
         $p = Join-Path $outDir $name
         if (Test-Path $p) { Copy-Item $p $tempUpdate -Force }
     }
