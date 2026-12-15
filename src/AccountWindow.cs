@@ -1,5 +1,4 @@
 ﻿using System;
-using System.Collections.Generic;
 using System.Diagnostics;
 using System.Drawing;
 using System.IO;
@@ -15,23 +14,14 @@ sealed class AccountWindow : Form
     internal const string LoginMarker = "[MCC] [DragonCoreTransfer] DC_TRANSFER_WAIT_LOGIN";
     internal static readonly TimeSpan DefaultReconnectDelay = TimeSpan.FromMinutes(5);
     private readonly RichTextBox log = new RichTextBox();
-    private readonly TextBox command = new TextBox();
     private readonly Label status = new Label();
-    private readonly CheckBox autoWalk = new CheckBox();
-    private readonly CheckBox autoReconnect = new CheckBox();
-    private readonly Button compressNow = WorkspaceTheme.Button("换矿", false);
-    private readonly Button mailNow = WorkspaceTheme.Button("邮寄", false);
-    private readonly Button reconnectNow = WorkspaceTheme.Button("立即重连", false);
-    private readonly Func<string> mailRecipientProvider;
-    private readonly Func<string> mailItemsProvider;
-    private readonly Timer pulse = new Timer();
+    private readonly bool autoWalkEnabled;
+    private readonly bool autoReconnectEnabled;
     private readonly Timer startupTimer = new Timer();
     private readonly Timer reconnectTimer = new Timer();
-    private readonly HashSet<Keys> held = new HashSet<Keys>();
     private Process child;
     private string temp;
     private string control;
-    private DateTime cancelUntil;
     private bool walkRequested;
     private bool mailing;
     private bool compressing;
@@ -42,6 +32,7 @@ sealed class AccountWindow : Form
     private bool authFailed;
     private bool transportConnected;
     private bool joined;
+    private bool forceShutdown;
     private bool closing;
     private string startupFailure;
     private string disconnectReason;
@@ -54,66 +45,50 @@ sealed class AccountWindow : Form
     internal string SessionStatus { get { return status.Text; } }
     internal event EventHandler SessionChanged;
 
-    public AccountWindow(string accountName, string password, bool walk, bool reconnect = true,
-        Func<string> getMailRecipient = null, Func<string> getMailItems = null)
+    public AccountWindow(string accountName, string password, bool walk, bool reconnect = true)
     {
         AccountName = accountName;
         loginPassword = password;
         pendingPassword = password;
-        mailRecipientProvider = getMailRecipient;
-        mailItemsProvider = getMailItems;
+        autoWalkEnabled = walk;
+        autoReconnectEnabled = reconnect;
         Text = "MCC · " + accountName;
-        Width = 940;
-        Height = 680;
-        MinimumSize = new Size(630, 430);
+        Width = 880;
+        Height = 620;
+        MinimumSize = new Size(560, 380);
         StartPosition = FormStartPosition.CenterParent;
         BackColor = WorkspaceTheme.Canvas;
         ForeColor = WorkspaceTheme.Ink;
         Font = WorkspaceTheme.Font(10);
-        KeyPreview = true;
 
         var layout = new TableLayoutPanel {
-            Dock = DockStyle.Fill, Padding = new Padding(24), ColumnCount = 1, RowCount = 3
+            Dock = DockStyle.Fill, Padding = new Padding(24), ColumnCount = 1, RowCount = 2
         };
         layout.RowStyles.Add(new RowStyle(SizeType.AutoSize));
         layout.RowStyles.Add(new RowStyle(SizeType.Percent, 100));
-        layout.RowStyles.Add(new RowStyle(SizeType.AutoSize));
-        status.AutoSize = true;
-        status.Margin = new Padding(0, 0, 16, 12);
-        status.ForeColor = WorkspaceTheme.Muted;
-        status.Text = "正在启动 MCC…";
-        var controls = new FlowLayoutPanel { Dock = DockStyle.Fill, AutoSize = true, Margin = Padding.Empty };
+
+        var header = new FlowLayoutPanel { Dock = DockStyle.Fill, AutoSize = true, Margin = Padding.Empty };
         var heading = new Label {
             Text = accountName, AutoSize = true, Font = WorkspaceTheme.Font(21, FontStyle.Bold),
             Margin = new Padding(0, 0, 0, 5)
         };
-        controls.Controls.Add(heading);
-        controls.SetFlowBreak(heading, true);
-        autoWalk.AutoSize = true;
-        autoWalk.Checked = walk;
-        autoWalk.Text = "进考古二区后走到 48 / 70 / 102";
-        autoWalk.CheckedChanged += delegate { if (!autoWalk.Checked && walkRequested) CancelWalking(); };
-        autoReconnect.AutoSize = true;
-        autoReconnect.Checked = reconnect;
-        autoReconnect.Text = "意外断开后 5 分钟自动重连";
-        autoReconnect.Margin = new Padding(12, 3, 0, 0);
-        autoReconnect.CheckedChanged += delegate { OnAutoReconnectChanged(); };
-        compressNow.Enabled = false;
-        compressNow.Margin = new Padding(12, 0, 0, 0);
-        compressNow.Click += delegate { TriggerSingleCompressFromUi(); };
-        mailNow.Enabled = false;
-        mailNow.Margin = new Padding(8, 0, 0, 0);
-        mailNow.Click += delegate { TriggerSingleMailFromUi(); };
-        reconnectNow.Visible = false;
-        reconnectNow.Margin = new Padding(8, 0, 0, 0);
-        reconnectNow.Click += delegate { ReconnectNow(); };
-        controls.Controls.Add(status);
-        controls.Controls.Add(autoWalk);
-        controls.Controls.Add(autoReconnect);
-        controls.Controls.Add(compressNow);
-        controls.Controls.Add(mailNow);
-        controls.Controls.Add(reconnectNow);
-        layout.Controls.Add(controls, 0, 0);
+        header.Controls.Add(heading);
+        header.SetFlowBreak(heading, true);
+
+        status.AutoSize = true;
+        status.Margin = new Padding(0, 0, 16, 12);
+        status.ForeColor = WorkspaceTheme.Muted;
+        status.Text = "正在启动 MCC…";
+        header.Controls.Add(status);
+
+        var hint = new Label {
+            Text = "关闭此窗口仅隐藏日志，账号继续在后台运行", AutoSize = true,
+            Font = WorkspaceTheme.Font(9), ForeColor = WorkspaceTheme.Muted,
+            Margin = new Padding(0, 2, 0, 12)
+        };
+        header.Controls.Add(hint);
+        layout.Controls.Add(header, 0, 0);
+
         log.ReadOnly = true;
         log.TabStop = false;
         log.Dock = DockStyle.Fill;
@@ -130,29 +105,9 @@ sealed class AccountWindow : Form
         }, 0, 0);
         logBody.Controls.Add(log, 0, 1);
         layout.Controls.Add(WorkspaceTheme.Card(logBody), 0, 1);
-
-        var composer = new TableLayoutPanel { Dock = DockStyle.Fill, ColumnCount = 2, AutoSize = true };
-        composer.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100));
-        composer.ColumnStyles.Add(new ColumnStyle(SizeType.AutoSize));
-        command.AccessibleName = "MCC 聊天或指令，F8 聚焦";
-        var inputFrame = WorkspaceTheme.Input(command);
-        inputFrame.Margin = new Padding(0, 9, 10, 0);
-        var send = WorkspaceTheme.Button("发送", true);
-        send.Margin = new Padding(0, 9, 0, 0);
-        composer.Controls.Add(inputFrame, 0, 0);
-        composer.Controls.Add(send, 1, 0);
-        layout.Controls.Add(composer, 0, 2);
         Controls.Add(layout);
 
-        command.Enter += delegate { StopMovement(); };
-        send.Click += delegate { SendCommand(); };
-        Shown += delegate { log.Select(); StartMcc(); };
-        Deactivate += delegate { StopMovement(); };
-        KeyDown += OnWindowKeyDown;
-        KeyUp += OnWindowKeyUp;
-        pulse.Interval = 75;
-        pulse.Tick += delegate { ApplyKeys(); };
-        pulse.Start();
+        Shown += delegate { StartMcc(); };
         startupTimer.Interval = 35000;
         startupTimer.Tick += delegate { HandleStartupTimeout(); };
         reconnectTimer.Interval = 1000;
@@ -181,20 +136,36 @@ sealed class AccountWindow : Form
         return split < 0 ? reason : reason.Substring(0, split);
     }
 
-    private void OnAutoReconnectChanged()
+    internal void ShowSession(Form owner)
     {
-        if (closing) return;
-        if (!autoReconnect.Checked && WaitingReconnect)
+        if (IsDisposed) return;
+        if (!Visible)
         {
-            reconnectTimer.Stop();
-            reconnectAt = DateTime.MinValue;
-            Ended = true;
-            SetStatus(disconnectReason ?? "已断开", true);
+            if (Owner == null) Show(owner);
+            else Show();
         }
-        else if (autoReconnect.Checked && Ended && !duplicate && !authFailed && (child == null || child.HasExited))
+        if (WindowState == FormWindowState.Minimized)
+            WindowState = FormWindowState.Normal;
+        log.SelectionStart = log.TextLength;
+        log.ScrollToCaret();
+        Activate();
+    }
+
+    internal void Shutdown()
+    {
+        forceShutdown = true;
+        if (!IsDisposed) Close();
+    }
+
+    protected override void OnFormClosing(FormClosingEventArgs e)
+    {
+        if (!forceShutdown && e.CloseReason == CloseReason.UserClosing)
         {
-            ScheduleReconnect(disconnectReason ?? "已断开");
+            e.Cancel = true;
+            Hide();
+            return;
         }
+        base.OnFormClosing(e);
     }
 
     private void ScheduleReconnect(string reason)
@@ -202,8 +173,6 @@ sealed class AccountWindow : Form
         disconnectReason = reason;
         Ended = false;
         reconnectAt = DateTime.UtcNow + DefaultReconnectDelay;
-        reconnectNow.Visible = true;
-        reconnectNow.Enabled = true;
         AddLine("[自动重连] " + reason + "，将于 5 分钟后自动重连。");
         UpdateReconnectStatus();
         reconnectTimer.Start();
@@ -231,13 +200,11 @@ sealed class AccountWindow : Form
         UpdateReconnectStatus();
     }
 
-    private void ReconnectNow()
+    internal void ReconnectNow()
     {
         if (closing || string.IsNullOrEmpty(loginPassword)) return;
         reconnectTimer.Stop();
         reconnectAt = DateTime.MinValue;
-        reconnectNow.Visible = false;
-        reconnectNow.Enabled = false;
         CleanupChildAndTemp();
         pendingPassword = loginPassword;
         duplicate = false;
@@ -247,7 +214,6 @@ sealed class AccountWindow : Form
         IsInTargetServer = false;
         mailing = false;
         compressing = false;
-        UpdateActionButtons();
         walkRequested = false;
         startupFailure = null;
         disconnectReason = null;
@@ -279,7 +245,7 @@ sealed class AccountWindow : Form
                 File.Copy(compressScript, Path.Combine(temp, "CompressOre.cs"));
             File.WriteAllText(Path.Combine(temp, "MinecraftClient.ini"), BuildConfiguration(AccountName), new UTF8Encoding(false));
             control = Path.Combine(temp, "keys.txt");
-            ApplyKeys();
+            File.WriteAllText(control, "0", Encoding.ASCII);
 
             var start = new ProcessStartInfo(exe, "BasicIO-NoColor") {
                 WorkingDirectory = temp, UseShellExecute = false, CreateNoWindow = true,
@@ -308,21 +274,17 @@ sealed class AccountWindow : Form
                     IsInTargetServer = false;
                     mailing = false;
                     compressing = false;
-                    UpdateActionButtons();
                     startupTimer.Stop();
-                    StopMovement();
                     string reason = duplicate ? "此账号已登录" :
                         startupFailure ?? (status.Text.StartsWith("登录失败") ? status.Text : "已断开");
                     disconnectReason = reason;
-                    if (ShouldAutoReconnect(autoReconnect.Checked, closing, duplicate, authFailed))
+                    if (ShouldAutoReconnect(autoReconnectEnabled, closing, duplicate, authFailed))
                     {
                         ScheduleReconnect(reason);
                     }
                     else
                     {
                         Ended = true;
-                        reconnectNow.Visible = !duplicate && !authFailed;
-                        reconnectNow.Enabled = reconnectNow.Visible;
                         SetStatus(reason, true);
                     }
                 }));
@@ -378,20 +340,6 @@ sealed class AccountWindow : Form
             + "Trigger_On_Login = true\nAction = \"script DragonCoreTransfer.cs\"\n";
     }
 
-    private void UpdateActionButtons()
-    {
-        bool ready = IsInTargetServer && !Ended && !WaitingReconnect && !mailing && !compressing;
-        mailNow.Enabled = ready;
-        compressNow.Enabled = ready;
-    }
-
-    private void TriggerSingleCompressFromUi()
-    {
-        string error;
-        if (!TriggerCompressOre(out error))
-            MessageBox.Show(this, error, "一键换矿", MessageBoxButtons.OK, MessageBoxIcon.Warning);
-    }
-
     internal bool TriggerCompressOre(out string error)
     {
         error = null;
@@ -417,26 +365,9 @@ sealed class AccountWindow : Form
         }
 
         compressing = true;
-        UpdateActionButtons();
         SetStatus("已登录 · 正在回城换矿…");
         WriteInput("/script CompressOre.cs");
         return true;
-    }
-
-    private void TriggerSingleMailFromUi()
-    {
-        string recipient = mailRecipientProvider != null ? (mailRecipientProvider() ?? "").Trim() : "";
-        string items = mailItemsProvider != null ? (mailItemsProvider() ?? "").Trim() : "";
-        if (!AccountManager.IsValidUsername(recipient))
-        {
-            MessageBox.Show(this, "请先在主界面「运行会话」下方的收件人 ID 框中填入有效的游戏 ID。", "一键邮寄",
-                MessageBoxButtons.OK, MessageBoxIcon.Information);
-            return;
-        }
-        if (items.Length == 0) items = "红铭碎末";
-        string error;
-        if (!TriggerMail(recipient, items, out error))
-            MessageBox.Show(this, error, "一键邮寄", MessageBoxButtons.OK, MessageBoxIcon.Warning);
     }
 
     internal bool TriggerMail(string recipient, string itemKeywords, out string error)
@@ -480,7 +411,6 @@ sealed class AccountWindow : Form
         }
 
         mailing = true;
-        UpdateActionButtons();
         SetStatus("已登录 · 正在邮寄给 " + recipient.Trim() + "…");
         WriteInput("/script MailItems.cs");
         return true;
@@ -557,11 +487,9 @@ sealed class AccountWindow : Form
                 SetStatus("已登录 · 未能进入考古二区");
             if (line.Contains("DC_TRANSFER_CONFIRMED"))
             {
-                StopMovement();
                 IsInTargetServer = true;
-                UpdateActionButtons();
                 SetStatus("已登录 · 考古二区");
-                if (autoWalk.Checked && !walkRequested)
+                if (autoWalkEnabled && !walkRequested)
                 {
                     if (File.Exists(Path.Combine(temp, "ArchaeologyWalk.cs")))
                     {
@@ -574,7 +502,6 @@ sealed class AccountWindow : Form
             if (line.Contains("MCC_ORE_STARTED") || line.Contains("MCC_ORE_RETURNING_SPAWN"))
             {
                 compressing = true;
-                UpdateActionButtons();
                 SetStatus("已登录 · 正在回城换矿…");
             }
             if (line.Contains("MCC_ORE_WALKING_NPC")) SetStatus("已登录 · 正在前往压缩NPC…");
@@ -582,11 +509,10 @@ sealed class AccountWindow : Form
             if (line.Contains("MCC_ORE_DONE"))
             {
                 compressing = false;
-                UpdateActionButtons();
                 int idx = line.IndexOf("MCC_ORE_DONE", StringComparison.Ordinal);
                 string summary = line.Substring(idx + "MCC_ORE_DONE".Length).Trim();
                 SetStatus(summary.Length > 0 ? "已登录 · " + summary : "已登录 · 换矿完成");
-                if (autoWalk.Checked && File.Exists(Path.Combine(temp, "ArchaeologyWalk.cs")))
+                if (autoWalkEnabled && File.Exists(Path.Combine(temp, "ArchaeologyWalk.cs")))
                 {
                     walkRequested = true;
                     WriteInput("/script ArchaeologyWalk.cs");
@@ -595,7 +521,6 @@ sealed class AccountWindow : Form
             if (line.Contains("MCC_ORE_FAILED"))
             {
                 compressing = false;
-                UpdateActionButtons();
                 int idx = line.IndexOf("MCC_ORE_FAILED", StringComparison.Ordinal);
                 string detail = line.Substring(idx + "MCC_ORE_FAILED".Length).Trim();
                 SetStatus(detail.Length > 0 ? "已登录 · 换矿失败(" + detail + ")" : "已登录 · 换矿失败");
@@ -603,7 +528,6 @@ sealed class AccountWindow : Form
             if (line.Contains("MCC_MAIL_STARTED"))
             {
                 mailing = true;
-                UpdateActionButtons();
                 SetStatus("已登录 · 正在邮寄…");
             }
             if (line.Contains("MCC_MAIL_WITHDRAWING"))
@@ -611,7 +535,6 @@ sealed class AccountWindow : Form
             if (line.Contains("MCC_MAIL_DONE"))
             {
                 mailing = false;
-                UpdateActionButtons();
                 var m = Regex.Match(line, @"mails=(\d+)\s+items=(\d+)");
                 SetStatus(m.Success
                     ? "已登录 · 已邮寄 " + m.Groups[1].Value + " 封 (" + m.Groups[2].Value + " 个)"
@@ -620,19 +543,16 @@ sealed class AccountWindow : Form
             if (line.Contains("MCC_MAIL_NO_ITEMS"))
             {
                 mailing = false;
-                UpdateActionButtons();
                 SetStatus("已登录 · 储物空间与背包均无匹配物品");
             }
             if (line.Contains("MCC_MAIL_SKIP_SELF"))
             {
                 mailing = false;
-                UpdateActionButtons();
                 SetStatus("已登录 · 跳过收件人本人");
             }
             if (line.Contains("MCC_MAIL_FAILED"))
             {
                 mailing = false;
-                UpdateActionButtons();
                 int idx = line.IndexOf("MCC_MAIL_FAILED", StringComparison.Ordinal);
                 string detail = line.Substring(idx + "MCC_MAIL_FAILED".Length).Trim();
                 SetStatus(detail.Length > 0 ? "已登录 · 邮寄失败(" + detail + ")" : "已登录 · 邮寄失败");
@@ -665,80 +585,6 @@ sealed class AccountWindow : Form
         if (child == null || input == null || child.HasExited) return;
         try { input.WriteLine(value); input.Flush(); }
         catch (IOException) { SetStatus("与 MCC 的连接已关闭"); }
-    }
-
-    private void SendCommand()
-    {
-        string value = command.Text.Trim();
-        command.Clear();
-        if (value.Length > 0) WriteInput(value);
-        log.Select();
-    }
-
-    private void OnWindowKeyDown(object sender, KeyEventArgs key)
-    {
-        if (key.KeyCode == Keys.F8)
-        {
-            if (command.Focused) log.Select();
-            else command.Focus();
-            key.SuppressKeyPress = true;
-            return;
-        }
-        if (key.KeyCode == Keys.Escape)
-        {
-            CancelWalking();
-            log.Select();
-            key.SuppressKeyPress = true;
-            return;
-        }
-        if (command.Focused)
-        {
-            if (key.KeyCode == Keys.Enter) { SendCommand(); key.SuppressKeyPress = true; }
-            return;
-        }
-        if (key.KeyCode == Keys.W || key.KeyCode == Keys.A || key.KeyCode == Keys.S ||
-            key.KeyCode == Keys.D || key.KeyCode == Keys.Space)
-        {
-            if (held.Add(key.KeyCode)) ApplyKeys();
-            key.SuppressKeyPress = true;
-        }
-    }
-
-    private void OnWindowKeyUp(object sender, KeyEventArgs key)
-    {
-        if (held.Remove(key.KeyCode)) ApplyKeys();
-    }
-
-    private void ApplyKeys()
-    {
-        if (control == null) return;
-        int keys = (held.Contains(Keys.W) ? 1 : 0)
-            | (held.Contains(Keys.S) ? 2 : 0)
-            | (held.Contains(Keys.A) ? 4 : 0)
-            | (held.Contains(Keys.D) ? 8 : 0)
-            | (held.Contains(Keys.Space) ? 16 : 0);
-        if (DateTime.UtcNow < cancelUntil) keys = 32;
-        string pending = control + ".next";
-        try
-        {
-            File.WriteAllText(pending, keys.ToString(System.Globalization.CultureInfo.InvariantCulture), Encoding.ASCII);
-            if (File.Exists(control)) File.Replace(pending, control, null);
-            else File.Move(pending, control);
-        }
-        catch (IOException) { }
-        catch (UnauthorizedAccessException) { }
-    }
-
-    private void StopMovement()
-    {
-        held.Clear();
-        ApplyKeys();
-    }
-
-    private void CancelWalking()
-    {
-        cancelUntil = DateTime.UtcNow.AddMilliseconds(250);
-        StopMovement();
     }
 
     private void CleanupChildAndTemp()
@@ -785,15 +631,10 @@ sealed class AccountWindow : Form
         reconnectTimer.Stop();
         reconnectTimer.Dispose();
         reconnectAt = DateTime.MinValue;
-        pulse.Dispose();
         startupTimer.Dispose();
         pendingPassword = null;
         loginPassword = null;
-        StopMovement();
         CleanupChildAndTemp();
         base.OnFormClosed(e);
     }
 }
-
-
-
