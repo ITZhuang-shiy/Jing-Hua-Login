@@ -1,0 +1,714 @@
+--- a/MinecraftClient/McClient.cs
++++ b/MinecraftClient/McClient.cs
+@@ -81,8 +81,11 @@
+         private float playerPitch;
+         private readonly PlayerPhysics playerPhysics = new();
+         private readonly MovementInput physicsInput = new();
++        private readonly ManualMovement? manualMovement;
++        internal bool HasManualMovement => manualMovement is not null;
+         private bool physicsInitialized = false;
+         private Location? pathTarget; // Current waypoint for physics-driven pathfinding
++        private Location? automaticDestination;
+         public enum MovementType { Sneak, Walk, Sprint }
+         private int sequenceId; // User for player block synchronization (Aka. digging, placing blocks, etc..)
+         private bool CanSendMessage = false;
+@@ -271,7 +274,9 @@
+             instance = this;
+             ConnectionAttempt = connectionAttempt;
+ 
+-            terrainAndMovementsEnabled = Config.Main.Advanced.TerrainAndMovements;
++            manualMovement = protocolversion == Protocol18Handler.MC_1_12_2_Version
++                ? ManualMovement.FromEnvironment() : null;
++            terrainAndMovementsEnabled = Config.Main.Advanced.TerrainAndMovements || manualMovement is not null;
+             inventoryHandlingEnabled = Config.Main.Advanced.InventoryHandling;
+             entityHandlingEnabled = Config.Main.Advanced.EntityHandling;
+ 
+@@ -575,6 +580,7 @@
+             isUnderSlab = false;
+             path = null;
+             pathTarget = null;
++            automaticDestination = null;
+             _yaw = null;
+             _pitch = null;
+             LastDigPosition = null;
+@@ -582,6 +588,7 @@
+             nextSneakingUpdate = DateTime.Now;
+ 
+             physicsInput.Reset();
++            manualMovement?.Stop();
+             world.Clear();
+             entities.Clear();
+             ClearKnownSigns();
+@@ -684,49 +691,58 @@
+                 TrySendMessageToServer();
+             }
+ 
+-            if (terrainAndMovementsEnabled && locationReceived)
++            if (terrainAndMovementsEnabled && locationReceived && gamemode == 3)
++            {
++                TickSpectatorTravel();
++            }
++            else if (terrainAndMovementsEnabled && locationReceived &&
++                (manualMovement is null || world.GetChunkColumn(location)?.FullyLoaded == true))
+             {
+                 lock (locationLock)
+                 {
+                     if (!physicsInitialized)
+                     {
+                         BlockShapes.Initialize();
+-                        playerPhysics.SetPosition(location.X, location.Y, location.Z);
++                        playerPhysics.Teleport(location.X, location.Y, location.Z);
+                         playerPhysics.Yaw = playerYaw;
+                         playerPhysics.Pitch = playerPitch;
++                        if (manualMovement is not null)
++                            playerPhysics.OnGround = CollisionDetector.IsOnGround(world, playerPhysics.GetBoundingBox());
+                         physicsInitialized = true;
+                     }
+ 
+-                    // Navigate pathfinding: set input based on current path
+-                    UpdatePathfindingInput();
+-
+-                    // Sync yaw/pitch if explicitly set (by commands/bots)
+-                    if (_yaw is not null) playerPhysics.Yaw = _yaw.Value;
+-                    if (_pitch is not null) playerPhysics.Pitch = _pitch.Value;
+-
+-                    // Update environment flags (water, lava, climbable)
+-                    playerPhysics.UpdateEnvironment(world);
+-
+-                    // Apply movement input
+-                    playerPhysics.ApplyInput(physicsInput);
+-
+-                    // Run one physics tick
+-                    playerPhysics.Tick(world);
+-
+-                    // Sync back to MCC location
+-                    location = new Location(
+-                        playerPhysics.Position.X,
+-                        playerPhysics.Position.Y,
+-                        playerPhysics.Position.Z);
+-
+-                    playerYaw = _yaw ?? playerYaw;
+-                    playerPitch = _pitch ?? playerPitch;
+-
+-                    // Send position packet
+-                    handler.SendLocationUpdate(location, playerPhysics.OnGround, playerPhysics.HorizontalCollision, _yaw, _pitch);
+-
+-                    _yaw = null;
+-                    _pitch = null;
++                    bool cancelPath = false;
++                    bool manualKeysHeld = manualMovement?.Read(physicsInput, out cancelPath) == true;
++                    if (manualKeysHeld || cancelPath)
++                    {
++                        CancelPath();
++                    }
++                    else
++                        UpdatePathfindingInput();
++
++                    if (pathTarget is not null)
++                        manualMovement?.Activate();
++
++                    if (manualMovement is null || manualMovement.Active || pathTarget is not null)
++                    {
++                        if (_yaw is not null) playerPhysics.Yaw = _yaw.Value;
++                        if (_pitch is not null) playerPhysics.Pitch = _pitch.Value;
++
++                        playerPhysics.UpdateEnvironment(world);
++                        playerPhysics.ApplyInput(physicsInput);
++                        playerPhysics.Tick(world);
++
++                        location = new Location(
++                            playerPhysics.Position.X,
++                            playerPhysics.Position.Y,
++                            playerPhysics.Position.Z);
++
++                        playerYaw = _yaw ?? playerYaw;
++                        playerPitch = _pitch ?? playerPitch;
++                        handler.SendLocationUpdate(location, playerPhysics.OnGround, playerPhysics.HorizontalCollision, _yaw, _pitch);
++                        _yaw = null;
++                        _pitch = null;
++                    }
+                 }
+             }
+ 
+@@ -1794,9 +1810,81 @@
+                 }
+                 else
+                 {
++                    automaticDestination = null;
+                     pathTarget = null;
+                     path = Movement.CalculatePath(world, location, goal, allowUnsafe, maxOffset, minOffset, timeout ?? TimeSpan.FromSeconds(5));
+                     return path is not null;
++                }
++            }
++        }
++
++        internal void CancelPath()
++        {
++            lock (locationLock)
++            {
++                path = null;
++                pathTarget = null;
++                automaticDestination = null;
++            }
++        }
++
++        internal bool WalkTo(Location goal, TimeSpan timeout)
++        {
++            lock (locationLock)
++            {
++                if (manualMovement is null || !locationReceived)
++                    return false;
++
++                CancelPath();
++                if (gamemode == 3)
++                {
++                    automaticDestination = goal;
++                    return true;
++                }
++
++                path = Movement.CalculatePath(world, location, goal, false, 0, 0, timeout, walkOnly: true);
++                if (path is not { Count: > 0 })
++                    return false;
++
++                automaticDestination = goal;
++                return true;
++            }
++        }
++
++        private void TickSpectatorTravel()
++        {
++            if (manualMovement is null)
++                return;
++
++            lock (locationLock)
++            {
++                manualMovement.Read(physicsInput, out bool cancelPath);
++                if (cancelPath)
++                    CancelPath();
++
++                if (automaticDestination is not Location destination ||
++                    world.GetChunkColumn(location)?.FullyLoaded != true)
++                    return;
++
++                // Spectator movement has no ground collision or gravity. Limit the
++                // step in three dimensions and let server mode determine eligibility.
++                const double blocksPerTick = 0.18;
++                Location remaining = destination - location;
++                double distance = location.Distance(destination);
++                if (distance < PhysicsConsts.CollisionEpsilon)
++                    return;
++
++                Location next = location + remaining * Math.Min(1, blocksPerTick / distance);
++                if (world.GetChunkColumn(next)?.FullyLoaded != true)
++                    return;
++
++                if (handler.SendLocationUpdate(next, false, false, _yaw, _pitch))
++                {
++                    location = next;
++                    playerYaw = _yaw ?? playerYaw;
++                    playerPitch = _pitch ?? playerPitch;
++                    _yaw = null;
++                    _pitch = null;
+                 }
+             }
+         }
+@@ -3536,6 +3624,12 @@
+         {
+             ClearTasks();
+ 
++            if (manualMovement is not null)
++            {
++                StopManualMovement();
++                locationReceived = false;
++            }
++
+             if (terrainAndMovementsRequested)
+             {
+                 terrainAndMovementsEnabled = true;
+@@ -3600,7 +3694,8 @@
+         {
+             double dx = target.X - location.X;
+             double dz = target.Z - location.Z;
+-            return dx * dx + dz * dz < 0.25; // within ~0.5 blocks horizontally
++            return dx * dx + dz * dz < 0.25 &&
++                (manualMovement is null || Math.Abs(target.Y - location.Y) < 0.75);
+         }
+ 
+         /// <summary>
+@@ -3641,7 +3736,8 @@
+         /// <returns>true if a movement is currently handled</returns>
+         public bool ClientIsMoving()
+         {
+-            return terrainAndMovementsEnabled && locationReceived && path is not null && path.Count > 0;
++            return terrainAndMovementsEnabled && locationReceived &&
++                (gamemode == 3 ? automaticDestination is not null : pathTarget is not null || path is { Count: > 0 });
+         }
+ 
+         /// <summary>
+@@ -3660,7 +3756,7 @@
+         public bool CancelMovement()
+         {
+             bool success = ClientIsMoving();
+-            path = null;
++            CancelPath();
+             return success;
+         }
+ 
+@@ -3708,6 +3804,8 @@
+                 if (physicsInitialized)
+                 {
+                     playerPhysics.Teleport(this.location.X, this.location.Y, this.location.Z);
++                    if (manualMovement is not null)
++                        playerPhysics.OnGround = CollisionDetector.IsOnGround(world, playerPhysics.GetBoundingBox());
+                 }
+             }
+         }
+@@ -4350,16 +4448,37 @@
+         {
+             // Initial gamemode on login
+             if (uuid == Guid.Empty)
+-                this.gamemode = gamemode;
++                SetLocalGamemode(gamemode);
+ 
+             // Further regular gamemode change events
+             if (onlinePlayers.ContainsKey(uuid))
+             {
+                 string playerName = onlinePlayers[uuid].Name;
+                 if (playerName == username)
+-                    this.gamemode = gamemode;
++                    SetLocalGamemode(gamemode);
+                 DispatchBotEvent(bot => bot.OnGamemodeUpdate(playerName, uuid, gamemode));
+             }
++        }
++
++        private void SetLocalGamemode(int newMode)
++        {
++            // Pre-1.16 join packets can include the hardcore bit.
++            newMode &= 7;
++            if (newMode != gamemode && (newMode is 3 || gamemode is 3))
++            {
++                Location? continuingDestination = newMode is 3 ? automaticDestination : null;
++                StopManualMovement();
++                automaticDestination = continuingDestination;
++            }
++            gamemode = newMode;
++        }
++
++        private void StopManualMovement()
++        {
++            manualMovement?.Stop();
++            physicsInput.Reset();
++            physicsInitialized = false;
++            CancelPath();
+         }
+ 
+         /// <summary>
+--- a/MinecraftClient/Mapping/Movement.cs
++++ b/MinecraftClient/Mapping/Movement.cs
+@@ -2,6 +2,7 @@
+ using System.Collections.Generic;
+ using System.Threading;
+ using System.Threading.Tasks;
++using MinecraftClient.Physics;
+ 
+ namespace MinecraftClient.Mapping
+ {
+@@ -148,11 +149,11 @@
+         /// <remarks>When location is unreachable, computation will reach timeout, then optionally fallback to a close location within maxOffset</remarks>
+         /// <returns>A list of locations, or null if calculation failed</returns>
+         public static Queue<Location>? CalculatePath(World world, Location start, Location goal, bool allowUnsafe,
+-            int maxOffset, int minOffset, TimeSpan timeout)
++            int maxOffset, int minOffset, TimeSpan timeout, bool walkOnly = false)
+         {
+             CancellationTokenSource cts = new();
+             Task<Queue<Location>?> pathfindingTask = Task.Factory.StartNew(() =>
+-                CalculatePath(world, start, goal, allowUnsafe, maxOffset, minOffset, cts.Token));
++                CalculatePath(world, start, goal, allowUnsafe, maxOffset, minOffset, cts.Token, walkOnly));
+             pathfindingTask.Wait(timeout);
+             if (!pathfindingTask.IsCompleted)
+             {
+@@ -179,14 +180,14 @@
+         /// <param name="ct">Token for stopping computation after a certain time</param>
+         /// <returns>A list of locations, or null if calculation failed</returns>
+         public static Queue<Location>? CalculatePath(World world, Location start, Location goal, bool allowUnsafe,
+-            int maxOffset, int minOffset, CancellationToken ct)
++            int maxOffset, int minOffset, CancellationToken ct, bool walkOnly = false)
+         {
+             // This is a bad configuration
+             if (minOffset > maxOffset)
+                 throw new ArgumentException("minOffset must be lower or equal to maxOffset", nameof(minOffset));
+ 
+             // Round start coordinates for easier calculation
+-            Location startLower = start.ToFloor();
++            Location startLower = walkOnly ? start.ToCenter() : start.ToFloor();
+             Location goalLower = goal.ToFloor();
+ 
+             // We always use distance squared so our limits must also be squared.
+@@ -222,7 +223,9 @@
+                     return ReconstructPath(cameFrom, current.Location, start, goal);
+ 
+                 // Discover neighbored blocks
+-                foreach (Location neighbor in GetAvailableMoves(world, current.Location, allowUnsafe))
++                var neighbors = walkOnly ? GetWalkingNeighbors(world, current.Location)
++                    : GetAvailableMoves(world, current.Location, allowUnsafe);
++                foreach (Location neighbor in neighbors)
+                 {
+                     // If we are cancelled: break
+                     if (ct.IsCancellationRequested)
+@@ -252,6 +255,37 @@
+                 return ReconstructPath(cameFrom, openSet.MinHScoreNode.Location, start, goal);
+ 
+             return null;
++        }
++
++        private static IEnumerable<Location> GetWalkingNeighbors(World world, Location current)
++        {
++            foreach (Direction direction in new[] { Direction.East, Direction.West, Direction.North, Direction.South })
++            {
++                Location next = Move(current, direction);
++                if (world.GetChunkColumn(next)?.FullyLoaded != true)
++                    continue;
++
++                // Find the actual top of a support block, including the 0.5 height of a bottom slab.
++                var supportBox = Aabb.OfSize(next.X, current.Y - 1.01, next.Z, PhysicsConsts.PlayerWidth, 1.62);
++                foreach (var shape in CollisionDetector.CollectBlockColliders(world, supportBox))
++                {
++                    double y = shape.MaxY;
++                    if (y < current.Y - 1.01 || y > current.Y + PhysicsConsts.StepHeight ||
++                        world.GetBlock(new Location(next.X, y - 0.01, next.Z)).Type.CanHarmPlayers())
++                        continue;
++
++                    var standing = Aabb.OfSize(next.X, y, next.Z, PhysicsConsts.PlayerWidth, PhysicsConsts.PlayerHeight);
++                    if (!CollisionDetector.NoCollision(world, standing) ||
++                        world.GetBlock(new Location(next.X, y, next.Z)).Type.IsLiquid())
++                        continue;
++
++                    var across = Aabb.OfSize(current.X, Math.Max(current.Y, y), current.Z,
++                        PhysicsConsts.PlayerWidth, PhysicsConsts.PlayerHeight)
++                        .ExpandTowards(next.X - current.X, 0, next.Z - current.Z);
++                    if (CollisionDetector.NoCollision(world, across))
++                        yield return new Location(next.X, y, next.Z);
++                }
++            }
+         }
+ 
+         /// <summary>
+@@ -713,4 +747,4 @@
+             return true;
+         }
+     }
+-}
+\ No newline at end of file
++}
+--- a/MinecraftClient/Physics/BlockShapes.cs
++++ b/MinecraftClient/Physics/BlockShapes.cs
+@@ -19,6 +19,8 @@
+         private static readonly Aabb FullBlock = new(0, 0, 0, 1, 1, 1);
+         private static readonly Aabb[] FullBlockArray = { FullBlock };
+         private static readonly Aabb[] EmptyArray = Array.Empty<Aabb>();
++        private static readonly Aabb[] BottomSlab = { new(0, 0, 0, 1, 0.5, 1) };
++        private static readonly Aabb[] TopSlab = { new(0, 0.5, 0, 1, 1, 1) };
+ 
+         private static FrozenDictionary<int, Aabb[]>? stateToShape;
+         private static Dictionary<string, object>? prismarineBlocks;
+@@ -48,7 +50,19 @@
+         /// <summary>
+         /// Get collision shapes for a Block at a specific position (state-aware)
+         /// </summary>
+-        public static Aabb[] GetShapes(Block block) => GetShapes(block.BlockId);
++        public static Aabb[] GetShapes(Block block)
++        {
++            if (Block.Palette.IdHasMetadata)
++            {
++                // Legacy block IDs identify the slab family; metadata bit 3 selects its half.
++                if (block.BlockId is 44 or 126 or 182 or 205)
++                    return (block.BlockMeta & 8) == 0 ? BottomSlab : TopSlab;
++                if (block.BlockId is 43 or 125 or 181 or 204)
++                    return FullBlockArray;
++            }
++
++            return GetShapes(block.BlockId);
++        }
+ 
+         /// <summary>
+         /// Check if a block state is effectively empty (no collision)
+--- a/MinecraftClient/Physics/CollisionDetector.cs
++++ b/MinecraftClient/Physics/CollisionDetector.cs
+@@ -10,6 +10,8 @@
+     /// </summary>
+     public static class CollisionDetector
+     {
++        private static readonly int[] LegacyAxisOrder = { 1, 0, 2 };
++
+         /// <summary>
+         /// Resolve movement with full collision detection including step-up.
+         /// This is the main entry point, equivalent to Entity.collide(Vec3).
+@@ -23,8 +25,8 @@
+             var colliders = CollectBlockColliders(world, entityBox.ExpandTowards(movement));
+             Vec3d resolved = CollideWithShapes(movement, entityBox, colliders);
+ 
+-            bool blockedX = movement.X != resolved.X;
+-            bool blockedZ = movement.Z != resolved.Z;
++            bool blockedX = Math.Abs(movement.X - resolved.X) > PhysicsConsts.CollisionEpsilon;
++            bool blockedZ = Math.Abs(movement.Z - resolved.Z) > PhysicsConsts.CollisionEpsilon;
+             bool blockedY = movement.Y != resolved.Y;
+             bool hitGroundDuringMove = blockedY && movement.Y < 0.0;
+ 
+@@ -46,7 +48,8 @@
+                     Vec3d stepMovement = new Vec3d(movement.X, stepY, movement.Z);
+                     Vec3d stepResolved = CollideWithShapes(stepMovement, stepBase, stepColliders);
+ 
+-                    if (stepResolved.HorizontalDistanceSqr() > resolved.HorizontalDistanceSqr())
++                    if (stepResolved.HorizontalDistanceSqr() >
++                        resolved.HorizontalDistanceSqr() + PhysicsConsts.CollisionEpsilon * PhysicsConsts.CollisionEpsilon)
+                     {
+                         double yOffset = entityBox.MinY - stepBase.MinY;
+                         return stepResolved.Subtract(0, yOffset, 0);
+@@ -67,7 +70,9 @@
+                 return movement;
+ 
+             Vec3d accumulated = Vec3d.Zero;
+-            int[] axisOrder = GetAxisStepOrder(movement);
++            // In 1.12.2, Entity.move resolves Y before either horizontal axis.
++            // A step must lift the player before testing lateral contact with the slab.
++            int[] axisOrder = Block.Palette.IdHasMetadata ? LegacyAxisOrder : GetAxisStepOrder(movement);
+ 
+             foreach (int axis in axisOrder)
+             {
+@@ -176,7 +181,7 @@
+                     heights.Add(h);
+             }
+ 
+-            if (heights.Count == 0)
++            if (heights.Count == 0 && !Block.Palette.IdHasMetadata)
+                 return new[] { maxUpStep };
+ 
+             var result = new float[heights.Count];
+--- /dev/null
++++ b/MinecraftClient/Physics/ManualMovement.cs
+@@ -0,0 +1,88 @@
++using System;
++using System.Globalization;
++using System.IO;
++
++namespace MinecraftClient.Physics
++{
++    /// <summary>
++    /// Reads held keys from an optional local keyboard frontend. A stale or
++    /// interrupted connection cannot leave a movement key held indefinitely.
++    /// </summary>
++    internal sealed class ManualMovement(string inputFile)
++    {
++        private static readonly TimeSpan InputTimeout = TimeSpan.FromMilliseconds(350);
++        private bool waitForRelease = true;
++
++        public bool Active { get; private set; }
++
++        public static ManualMovement? FromEnvironment()
++        {
++            string? inputFile = Environment.GetEnvironmentVariable("MCC_MANUAL_MOVEMENT_FILE");
++            return string.IsNullOrEmpty(inputFile) ? null : new(inputFile);
++        }
++
++        public void Stop()
++        {
++            Active = false;
++            waitForRelease = true;
++        }
++
++        public void Activate() => Active = true;
++
++        public bool Read(MovementInput input, out bool cancelPath)
++        {
++            input.Reset();
++            cancelPath = false;
++            if (!TryReadKeys(out int keys))
++                return false;
++
++            if (keys == 32)
++            {
++                cancelPath = true;
++                waitForRelease = true;
++                return false;
++            }
++
++            if (keys == 0)
++            {
++                waitForRelease = false;
++                return false;
++            }
++
++            if (waitForRelease)
++                return false;
++
++            input.Forward = (keys & 1) != 0;
++            input.Back = (keys & 2) != 0;
++            input.Left = (keys & 4) != 0;
++            input.Right = (keys & 8) != 0;
++            input.Jump = (keys & 16) != 0;
++            Active = true;
++            return true;
++        }
++
++        private bool TryReadKeys(out int keys)
++        {
++            keys = 0;
++            try
++            {
++                using var stream = new FileStream(inputFile, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete);
++                if (stream.Length is < 1 or > 3 ||
++                    DateTime.UtcNow - File.GetLastWriteTimeUtc(stream.SafeFileHandle) > InputTimeout)
++                    return false;
++
++                using var reader = new StreamReader(stream);
++                return int.TryParse(reader.ReadToEnd(), NumberStyles.None, CultureInfo.InvariantCulture, out keys)
++                    && keys is >= 0 and <= 32;
++            }
++            catch (IOException)
++            {
++                return false;
++            }
++            catch (UnauthorizedAccessException)
++            {
++                return false;
++            }
++        }
++    }
++}
+--- a/MinecraftClient/Protocol/Handlers/Protocol18.cs
++++ b/MinecraftClient/Protocol/Handlers/Protocol18.cs
+@@ -1509,7 +1509,7 @@
+ 
+                     if (protocolVersion >= MC_1_15_Version)
+                         dataTypes.ReadNextLong(packetData); // Hashed world seed - 1.15 and above
+-                    dataTypes.ReadNextByte(packetData); // Gamemode
++                    var respawnGamemode = dataTypes.ReadNextByte(packetData);
+ 
+                     switch (protocolVersion)
+                     {
+@@ -1545,6 +1545,7 @@
+                     if (protocolVersion >= MC_1_20_2_Version)
+                         dataTypes.ReadNextBool(packetData); // Copy metadata (Data Kept) - 1.20.2 and above
+ 
++                    handler.OnGamemodeUpdate(Guid.Empty, respawnGamemode);
+                     handler.OnRespawn();
+                     break;
+                 case PacketTypesIn.PlayerPositionAndLook:
+@@ -1601,7 +1602,13 @@
+                             handler.UpdateLocation(location, yaw, pitch);
+                             SendPacket(PacketTypesOut.TeleportConfirm, DataTypes.GetVarInt(teleportId));
+ 
+-                            if (Config.Main.Advanced.TemporaryFixBadpacket)
++                            if (handler is McClient { HasManualMovement: true })
++                            {
++                                // The 1.12.2 client echoes the server position after confirming a teleport.
++                                // This lets the server start streaming terrain before any simulated movement.
++                                SendLocationUpdate(location, false, false, yaw, pitch, forceUpdate: true, forcePosition: true);
++                            }
++                            else if (Config.Main.Advanced.TemporaryFixBadpacket)
+                             {
+                                 SendLocationUpdate(location, true, false, yaw, pitch, true);
+ 
+@@ -5476,7 +5483,7 @@
+         }
+ 
+         public bool SendLocationUpdate(Location location, bool onGround, bool horizontalCollision, float? yaw = null, float? pitch = null,
+-            bool forceUpdate = false)
++            bool forceUpdate = false, bool forcePosition = false)
+         {
+             if (handler.GetTerrainEnabled())
+             {
+@@ -5559,7 +5566,7 @@
+                     }
+                     else
+                     {
+-                        positionChanged = distSqr > 4.0E-8 || positionReminder >= positionReminderInterval;
++                        positionChanged = forcePosition || distSqr > 4.0E-8 || positionReminder >= positionReminderInterval;
+                         bool movementStateChanged = onGround != lastSentOnGround
+                             || (supportsHorizontalCollision && horizontalCollision != lastSentHorizontalCollision);
+ 
+--- a/MinecraftClient/Scripting/ChatBot.cs
++++ b/MinecraftClient/Scripting/ChatBot.cs
+@@ -1270,6 +1270,22 @@
+         }
+ 
+         /// <summary>
++        /// Cancel the queued walking path, allowing the movement engine to settle naturally.
++        /// </summary>
++        protected void CancelMovementPath()
++        {
++            Handler.CancelPath();
++        }
++
++        /// <summary>
++        /// Queue a walking path using collision heights, with no jump or teleport.
++        /// </summary>
++        protected bool WalkToLocation(Location location, TimeSpan timeout)
++        {
++            return Handler.WalkTo(location, timeout);
++        }
++
++        /// <summary>
+         /// Look at the specified location
+         /// </summary>
+         /// <param name="location">Location to look at</param>
+--- a/MinecraftClient/Proxy/ProxyHandler.cs
++++ b/MinecraftClient/Proxy/ProxyHandler.cs
+@@ -1,4 +1,5 @@
+ ﻿using System.Net.Sockets;
++using System;
+ using Starksoft.Aspen.Proxy;
+ using Tomlet.Attributes;
+ 
+@@ -58,6 +59,17 @@
+         private static readonly ProxyClientFactory factory = new();
+         private static IProxyClient? proxy;
+         private static bool proxy_ok = false;
++        private static readonly string? LauncherHost = TakeEnvironment("MCC_SOCKS5_HOST");
++        private static readonly string? LauncherPort = TakeEnvironment("MCC_SOCKS5_PORT");
++        private static readonly string? LauncherUsername = TakeEnvironment("MCC_SOCKS5_USERNAME");
++        private static readonly string? LauncherPassword = TakeEnvironment("MCC_SOCKS5_PASSWORD");
++
++        private static string? TakeEnvironment(string name)
++        {
++            string? value = Environment.GetEnvironmentVariable(name);
++            Environment.SetEnvironmentVariable(name, null);
++            return value;
++        }
+ 
+         /// <summary>
+         /// Create a regular TcpClient or a proxied TcpClient according to the app Settings.
+@@ -68,6 +80,9 @@
+ 
+         public static TcpClient NewTcpClient(string host, int port, bool login = false)
+         {
++            if (LauncherHost is not null)
++                return ConnectLauncherProxy(LauncherHost, host, port);
++
+             try
+             {
+                 if (login ? Config.Enabled_Login : Config.Enabled_Ingame)
+@@ -104,5 +119,23 @@
+                 throw new SocketException((int)SocketError.HostUnreachable);
+             }
+         }
++
++        private static TcpClient ConnectLauncherProxy(string proxyHost, string host, int port)
++        {
++            try
++            {
++                if (string.IsNullOrWhiteSpace(proxyHost) || !ushort.TryParse(LauncherPort, out ushort proxyPort) || proxyPort == 0)
++                    throw new SocketException((int)SocketError.InvalidArgument);
++                var proxyClient = string.IsNullOrEmpty(LauncherUsername) && string.IsNullOrEmpty(LauncherPassword)
++                    ? factory.CreateProxyClient(ProxyType.Socks5, proxyHost, proxyPort)
++                    : factory.CreateProxyClient(ProxyType.Socks5, proxyHost, proxyPort, LauncherUsername ?? "", LauncherPassword ?? "");
++                return proxyClient.CreateConnection(host, port);
++            }
++            catch (Exception error) when (error is ProxyException or ArgumentException or SocketException)
++            {
++                ConsoleIO.WriteLineFormatted("[MCC] MCC_SOCKS5_CONNECTION_FAILED");
++                throw new SocketException((int)SocketError.HostUnreachable);
++            }
++        }
+     }
+ }
