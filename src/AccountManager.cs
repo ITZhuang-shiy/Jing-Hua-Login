@@ -68,10 +68,16 @@ sealed class AccountManager : Form
                 e.SetObserved();
             };
 
-            cleanedOrphansOnStart = ChildProcessJob.CleanupOrphanClients(AppDomain.CurrentDomain.BaseDirectory);
-
             Application.EnableVisualStyles();
             Application.SetCompatibleTextRenderingDefault(false);
+            if (!EnsureDisclaimerAccepted(UserFile("disclaimer-accepted.txt")))
+            {
+                mutex.ReleaseMutex();
+                return;
+            }
+
+            cleanedOrphansOnStart = ChildProcessJob.CleanupOrphanClients(AppDomain.CurrentDomain.BaseDirectory);
+
             try
             {
                 Application.Run(new AccountManager());
@@ -82,6 +88,92 @@ sealed class AccountManager : Form
                 mutex.ReleaseMutex();
             }
         }
+    }
+
+    internal static bool EnsureDisclaimerAccepted(string markerPath)
+    {
+        try
+        {
+            if (File.Exists(markerPath)) return true;
+        }
+        catch { }
+
+        using (var dialog = CreateDisclaimerDialog())
+        {
+            if (dialog.ShowDialog() != DialogResult.OK)
+                return false;
+        }
+
+        try
+        {
+            string dir = Path.GetDirectoryName(markerPath);
+            if (!string.IsNullOrEmpty(dir)) Directory.CreateDirectory(dir);
+            File.WriteAllText(markerPath,
+                "accepted=1\r\ntime=" + DateTime.Now.ToString("yyyy-MM-dd HH:mm:ss") + "\r\n",
+                new System.Text.UTF8Encoding(false));
+        }
+        catch { }
+        return true;
+    }
+
+    internal static Form CreateDisclaimerDialog()
+    {
+        var dialog = new Form {
+            Text = "使用免责声明",
+            FormBorderStyle = FormBorderStyle.FixedDialog,
+            StartPosition = FormStartPosition.CenterScreen,
+            MaximizeBox = false,
+            MinimizeBox = false,
+            ShowInTaskbar = true,
+            ClientSize = new Size(490, 290),
+            BackColor = WorkspaceTheme.Canvas,
+            ForeColor = WorkspaceTheme.Ink,
+            Font = WorkspaceTheme.Font(10)
+        };
+
+        var layout = new TableLayoutPanel {
+            Dock = DockStyle.Fill, Padding = new Padding(22, 18, 22, 18), ColumnCount = 1, RowCount = 3
+        };
+        layout.RowStyles.Add(new RowStyle(SizeType.Absolute, 36));
+        layout.RowStyles.Add(new RowStyle(SizeType.Percent, 100));
+        layout.RowStyles.Add(new RowStyle(SizeType.Absolute, 48));
+
+        var heading = new Label {
+            Text = "使用免责声明", AutoSize = true, Font = WorkspaceTheme.Font(15, FontStyle.Bold),
+            ForeColor = WorkspaceTheme.Ink, Margin = Padding.Empty
+        };
+        layout.Controls.Add(heading, 0, 0);
+
+        var bodyPanel = new Panel { Dock = DockStyle.Fill, Padding = new Padding(14, 12, 14, 12), BackColor = Color.Transparent };
+        var body = new Label {
+            Dock = DockStyle.Fill,
+            ForeColor = WorkspaceTheme.Ink,
+            Font = WorkspaceTheme.Font(9.5f),
+            Text = "本工具免费仅供学习交流，账号密码仅加密保存在你本地电脑，不上传任何数据。\r\n\r\n"
+                 + "使用本工具产生的任何后果（包括但不限于封号、封 IP、掉线、物品/邮件误寄损失、电脑环境异常等）均由使用者自行承担，与作者无关。\r\n\r\n"
+                 + "严禁倒卖或恶意破坏服务器。点击「我已阅读并同意」后方可进入软件，如不同意请关闭并删除本工具。"
+        };
+        bodyPanel.Controls.Add(body);
+        layout.Controls.Add(WorkspaceTheme.Card(bodyPanel), 0, 1);
+
+        var actions = new FlowLayoutPanel {
+            Dock = DockStyle.Fill, FlowDirection = FlowDirection.RightToLeft,
+            WrapContents = false, Margin = new Padding(0, 10, 0, 0), Padding = Padding.Empty
+        };
+        var accept = WorkspaceTheme.Button("我已阅读并同意", true);
+        accept.DialogResult = DialogResult.OK;
+        accept.Margin = Padding.Empty;
+        var decline = WorkspaceTheme.Button("拒绝并退出", false);
+        decline.DialogResult = DialogResult.Cancel;
+        decline.Margin = new Padding(0, 0, 10, 0);
+        actions.Controls.Add(accept);
+        actions.Controls.Add(decline);
+        layout.Controls.Add(actions, 0, 2);
+
+        dialog.Controls.Add(layout);
+        dialog.AcceptButton = accept;
+        dialog.CancelButton = decline;
+        return dialog;
     }
 
     private static void LogCrash(string source, Exception ex)
