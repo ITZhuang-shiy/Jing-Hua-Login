@@ -40,6 +40,7 @@ $sources = @(
     "$srcDir\AccountManager.cs",
     "$srcDir\AccountWindow.cs",
     "$srcDir\AppUpdater.cs",
+    "$srcDir\ChildProcessJob.cs",
     "$srcDir\CredentialStore.cs",
     "$srcDir\ProtectedSettingsFile.cs",
     "$srcDir\WorkspaceTheme.cs"

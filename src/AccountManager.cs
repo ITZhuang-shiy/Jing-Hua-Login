@@ -29,6 +29,8 @@ sealed class AccountManager : Form
     private readonly Dictionary<string, AccountWindow> accounts =
         new Dictionary<string, AccountWindow>(StringComparer.OrdinalIgnoreCase);
     private readonly HashSet<AccountWindow> checkedAccounts = new HashSet<AccountWindow>();
+    private readonly Queue<string> zoneBag = new Queue<string>();
+    private readonly Random zoneRng = new Random();
     private Button showSessionBtn;
     private Button logoutSessionBtn;
     private LinkLabel selectAllSessionsLink;
@@ -38,6 +40,7 @@ sealed class AccountManager : Form
     private Dictionary<string, string> savedAccounts = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
     private bool vaultUnavailable;
     private bool checkingUpdate;
+    private static int cleanedOrphansOnStart;
 
     [STAThread]
     private static void Main()
@@ -52,11 +55,50 @@ sealed class AccountManager : Form
                 return;
             }
 
+            Application.SetUnhandledExceptionMode(UnhandledExceptionMode.CatchException);
+            Application.ThreadException += delegate(object sender, ThreadExceptionEventArgs e) {
+                LogCrash("UIThreadException", e.Exception);
+            };
+            AppDomain.CurrentDomain.UnhandledException += delegate(object sender, UnhandledExceptionEventArgs e) {
+                LogCrash("UnhandledException(terminating=" + e.IsTerminating + ")", e.ExceptionObject as Exception);
+                if (e.IsTerminating) ChildProcessJob.Shared.Dispose();
+            };
+            TaskScheduler.UnobservedTaskException += delegate(object sender, UnobservedTaskExceptionEventArgs e) {
+                LogCrash("UnobservedTaskException", e.Exception);
+                e.SetObserved();
+            };
+
+            cleanedOrphansOnStart = ChildProcessJob.CleanupOrphanClients(AppDomain.CurrentDomain.BaseDirectory);
+
             Application.EnableVisualStyles();
             Application.SetCompatibleTextRenderingDefault(false);
-            Application.Run(new AccountManager());
-            mutex.ReleaseMutex();
+            try
+            {
+                Application.Run(new AccountManager());
+            }
+            finally
+            {
+                ChildProcessJob.Shared.Dispose();
+                mutex.ReleaseMutex();
+            }
         }
+    }
+
+    private static void LogCrash(string source, Exception ex)
+    {
+        try
+        {
+            string path = UserFile("crash.log");
+            string dir = Path.GetDirectoryName(path);
+            if (!string.IsNullOrEmpty(dir)) Directory.CreateDirectory(dir);
+            if (File.Exists(path) && new FileInfo(path).Length > 512 * 1024)
+                File.Delete(path);
+            string entry = "[" + DateTime.Now.ToString("yyyy-MM-dd HH:mm:ss") + "] " + source + Environment.NewLine
+                + (ex != null ? ex.ToString() : "(no exception object)") + Environment.NewLine
+                + "----------------------------------------" + Environment.NewLine;
+            File.AppendAllText(path, entry, new System.Text.UTF8Encoding(false));
+        }
+        catch { }
     }
 
     internal AccountManager() : this(new CredentialStore(UserFile("accounts.dat")))
@@ -139,7 +181,15 @@ sealed class AccountManager : Form
             ShowFeedback("无法读取本地账号列表，仍可手动登录。", true);
         }
         RefreshSavedAccounts();
-        Shown += delegate { username.Focus(); CheckForUpdatesAsync(true); };
+        Shown += delegate {
+            username.Focus();
+            if (cleanedOrphansOnStart > 0)
+            {
+                ShowFeedback("已自动清理 " + cleanedOrphansOnStart + " 个上次异常残留的后台客户端，可直接重新登录。", false);
+                cleanedOrphansOnStart = 0;
+            }
+            CheckForUpdatesAsync(true);
+        };
     }
 
     private async void CheckForUpdatesAsync(bool silent)
@@ -218,7 +268,7 @@ sealed class AccountManager : Form
         password.UseSystemPasswordChar = true;
         form.Controls.Add(WorkspaceTheme.Input(password), 0, 4);
 
-        autoWalk.Text = "进入考古二区后自动前往挂机点";
+        autoWalk.Text = "进入考古2/3/4区后自动前往挂机点";
         autoWalk.Checked = true;
         autoWalk.AutoSize = true;
         autoWalk.ForeColor = WorkspaceTheme.Ink;
@@ -617,7 +667,7 @@ sealed class AccountManager : Form
 
         if (triggered == 0)
         {
-            ShowFeedback("勾选的账号中没有可执行换矿的在线考古二区账号（需先进入考古二区）。", true);
+            ShowFeedback("勾选的账号中没有可执行换矿的在线考古区账号（需先进入考古区）。", true);
             return;
         }
         string msg = "已触发 " + triggered + " 个勾选账号回城并智能兑换「红铭碎末」";
@@ -671,7 +721,7 @@ sealed class AccountManager : Form
 
         if (triggered == 0)
         {
-            ShowFeedback("勾选的账号中没有可邮寄的在线考古二区账号（需先进入考古二区且不能寄给收件人本人）。", true);
+            ShowFeedback("勾选的账号中没有可邮寄的在线考古区账号（需先进入考古区且不能寄给收件人本人）。", true);
             return;
         }
         string msg = "已触发 " + triggered + " 个勾选账号向 " + recipient + " 邮寄「" + items + "」";
@@ -909,6 +959,23 @@ sealed class AccountManager : Form
         return true;
     }
 
+    private string NextRandomZone()
+    {
+        if (zoneBag.Count == 0)
+        {
+            var list = new List<string>(AccountWindow.TargetZones);
+            for (int i = list.Count - 1; i > 0; i--)
+            {
+                int j = zoneRng.Next(i + 1);
+                string tmp = list[i];
+                list[i] = list[j];
+                list[j] = tmp;
+            }
+            foreach (string z in list) zoneBag.Enqueue(z);
+        }
+        return zoneBag.Dequeue();
+    }
+
     private bool StartAccount(string name, string secret, bool show, bool saveOnSuccess)
     {
         AccountWindow existing;
@@ -918,7 +985,7 @@ sealed class AccountManager : Form
             existing.Shutdown();
         }
         string pendingSave = saveOnSuccess ? secret : null;
-        var window = new AccountWindow(name, secret, autoWalk.Checked, autoReconnect.Checked);
+        var window = new AccountWindow(name, secret, autoWalk.Checked, autoReconnect.Checked, NextRandomZone);
         var item = new ListViewItem(new[] { name, window.SessionStatus }) { Tag = window };
         item.ToolTipText = window.SessionStatus;
         accounts.Add(name, window);
@@ -927,6 +994,7 @@ sealed class AccountManager : Form
         item.Selected = true;
         RefreshSessions();
         window.SessionChanged += delegate {
+            if (IsDisposed || Disposing || item.ListView == null) return;
             item.SubItems[1].Text = window.SessionStatus;
             item.ToolTipText = window.SessionStatus;
             sessions.Invalidate();
