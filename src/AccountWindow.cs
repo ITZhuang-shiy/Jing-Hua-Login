@@ -26,6 +26,8 @@ sealed class AccountWindow : Form
     private readonly System.Windows.Forms.Timer startupTimer = new System.Windows.Forms.Timer();
     private readonly System.Windows.Forms.Timer reconnectTimer = new System.Windows.Forms.Timer();
     private readonly System.Windows.Forms.Timer statusRestoreTimer = new System.Windows.Forms.Timer();
+    private readonly System.Windows.Forms.Timer walkWatchdogTimer = new System.Windows.Forms.Timer();
+    private int walkScriptRetries;
     private readonly object pendingLock = new object();
     private readonly Queue<string> pendingLines = new Queue<string>();
     private readonly Queue<string> logHistory = new Queue<string>();
@@ -129,6 +131,8 @@ sealed class AccountWindow : Form
         reconnectTimer.Tick += delegate { TickReconnect(); };
         statusRestoreTimer.Interval = 8000;
         statusRestoreTimer.Tick += delegate { RestoreSteadyStatus(); };
+        walkWatchdogTimer.Interval = 25000;
+        walkWatchdogTimer.Tick += delegate { HandleWalkWatchdog(); };
     }
 
     internal static bool ShouldAutoReconnect(bool autoReconnectEnabled, bool isClosing, bool isDuplicate, bool isAuthFailed)
@@ -244,6 +248,8 @@ sealed class AccountWindow : Form
         if (closing || string.IsNullOrEmpty(loginPassword)) return;
         reconnectTimer.Stop();
         statusRestoreTimer.Stop();
+        walkWatchdogTimer.Stop();
+        walkScriptRetries = 0;
         reconnectAt = DateTime.MinValue;
         currentZoneLabel = "考古区";
         steadyStatus = "已登录 · 考古区";
@@ -325,6 +331,8 @@ sealed class AccountWindow : Form
                 compressing = false;
                 startupTimer.Stop();
                 statusRestoreTimer.Stop();
+                walkWatchdogTimer.Stop();
+                walkScriptRetries = 0;
                 currentZoneLabel = "考古区";
                 steadyStatus = "已登录 · 考古区";
                 string reason = duplicate ? "此账号已登录" :
@@ -480,6 +488,43 @@ sealed class AccountWindow : Form
         if (p == null) return true;
         try { return p.HasExited; }
         catch { return true; }
+    }
+
+    private void StartAutoWalk(bool showWaitingStatus)
+    {
+        string currentTemp = temp;
+        if (!autoWalkEnabled || closing || Ended || WaitingReconnect || !IsInTargetServer ||
+            string.IsNullOrEmpty(currentTemp) || !File.Exists(Path.Combine(currentTemp, "ArchaeologyWalk.cs")))
+            return;
+
+        walkRequested = true;
+        walkScriptRetries = 0;
+        walkWatchdogTimer.Stop();
+        walkWatchdogTimer.Start();
+        if (showWaitingStatus)
+            SetStatus("已登录 · " + currentZoneLabel + " · 等待地形");
+        WriteInput("/script ArchaeologyWalk.cs");
+    }
+
+    private void HandleWalkWatchdog()
+    {
+        walkWatchdogTimer.Stop();
+        if (closing || Ended || WaitingReconnect || !IsInTargetServer || mailing || compressing) return;
+        string currentTemp = temp;
+        if (walkScriptRetries < 2 && !string.IsNullOrEmpty(currentTemp) &&
+            File.Exists(Path.Combine(currentTemp, "ArchaeologyWalk.cs")))
+        {
+            walkScriptRetries++;
+            AppendLocalLog("[自动寻路] 等待地形超时未收到脚本响应，正在第 " + walkScriptRetries + " 次重试…");
+            SetStatus("已登录 · " + currentZoneLabel + " · 重试加载地形(" + walkScriptRetries + ")");
+            walkWatchdogTimer.Start();
+            WriteInput("/script ArchaeologyWalk.cs");
+        }
+        else
+        {
+            SetStatus("已登录 · " + currentZoneLabel + " · 等待区块超时");
+            ScheduleStatusRestore();
+        }
     }
 
     private void ScheduleStatusRestore()
@@ -638,17 +683,12 @@ sealed class AccountWindow : Form
             IsInTargetServer = true;
             steadyStatus = "已登录 · " + currentZoneLabel;
             SetStatus(steadyStatus);
-            string currentTemp = temp;
-            if (autoWalkEnabled && !walkRequested && !string.IsNullOrEmpty(currentTemp) &&
-                File.Exists(Path.Combine(currentTemp, "ArchaeologyWalk.cs")))
-            {
-                walkRequested = true;
-                SetStatus("已登录 · " + currentZoneLabel + " · 等待地形");
-                WriteInput("/script ArchaeologyWalk.cs");
-            }
+            if (autoWalkEnabled && !walkRequested)
+                StartAutoWalk(true);
         }
         if (line.Contains("MCC_ORE_STARTED") || line.Contains("MCC_ORE_RETURNING_SPAWN"))
         {
+            walkWatchdogTimer.Stop();
             compressing = true;
             SetStatus("已登录 · 正在回城换矿…");
         }
@@ -661,13 +701,8 @@ sealed class AccountWindow : Form
             string summary = line.Substring(idx + "MCC_ORE_DONE".Length).Trim();
             SetStatus(summary.Length > 0 ? "已登录 · " + summary : "已登录 · 换矿完成");
             ScheduleStatusRestore();
-            string currentTemp = temp;
-            if (autoWalkEnabled && !string.IsNullOrEmpty(currentTemp) &&
-                File.Exists(Path.Combine(currentTemp, "ArchaeologyWalk.cs")))
-            {
-                walkRequested = true;
-                WriteInput("/script ArchaeologyWalk.cs");
-            }
+            if (autoWalkEnabled)
+                StartAutoWalk(false);
         }
         if (line.Contains("MCC_ORE_FAILED"))
         {
@@ -713,16 +748,43 @@ sealed class AccountWindow : Form
             SetStatus(detail.Length > 0 ? "已登录 · 邮寄失败(" + detail + ")" : "已登录 · 邮寄失败");
             ScheduleStatusRestore();
         }
-        if (line.Contains("MCC_AUTO_WALK_STARTED")) SetStatus("已登录 · " + currentZoneLabel + " · 正在前往挂机点");
+        if (line.Contains("MCC_AUTO_WALK_LOADED")) walkWatchdogTimer.Stop();
+        if (line.Contains("MCC_AUTO_WALK_STARTED"))
+        {
+            walkWatchdogTimer.Stop();
+            SetStatus("已登录 · " + currentZoneLabel + " · 正在前往挂机点");
+        }
+        if (line.Contains("MCC_AUTO_WALK_RETRY"))
+        {
+            walkWatchdogTimer.Stop();
+            SetStatus("已登录 · " + currentZoneLabel + " · 重新寻路前往挂机点");
+        }
         if (line.Contains("MCC_AUTO_WALK_ARRIVED"))
         {
+            walkWatchdogTimer.Stop();
             steadyStatus = "已登录 · " + currentZoneLabel + " · 已到达挂机点";
             SetStatus(steadyStatus);
         }
-        if (line.Contains("MCC_AUTO_WALK_SPECTATOR_CONTINUING")) SetStatus("已登录 · " + currentZoneLabel + " · 旁观模式续走");
-        if (line.Contains("MCC_AUTO_WALK_STOPPED")) SetStatus("已登录 · " + currentZoneLabel + " · 自动走路已停止");
-        if (line.Contains("MCC_AUTO_WALK_NO_PATH")) SetStatus("已登录 · " + currentZoneLabel + " · 未找到可步行路线");
-        if (line.Contains("MCC_AUTO_WALK_NO_TERRAIN")) SetStatus("已登录 · " + currentZoneLabel + " · 等待区块超时");
+        if (line.Contains("MCC_AUTO_WALK_SPECTATOR_CONTINUING"))
+        {
+            walkWatchdogTimer.Stop();
+            SetStatus("已登录 · " + currentZoneLabel + " · 旁观模式续走");
+        }
+        if (line.Contains("MCC_AUTO_WALK_STOPPED"))
+        {
+            walkWatchdogTimer.Stop();
+            SetStatus("已登录 · " + currentZoneLabel + " · 自动走路已停止");
+        }
+        if (line.Contains("MCC_AUTO_WALK_NO_PATH"))
+        {
+            walkWatchdogTimer.Stop();
+            SetStatus("已登录 · " + currentZoneLabel + " · 未找到可步行路线");
+        }
+        if (line.Contains("MCC_AUTO_WALK_NO_TERRAIN"))
+        {
+            walkWatchdogTimer.Stop();
+            SetStatus("已登录 · " + currentZoneLabel + " · 等待区块超时");
+        }
     }
 
     private static string SanitizeLogLine(string line)
@@ -848,6 +910,8 @@ sealed class AccountWindow : Form
         reconnectTimer.Dispose();
         statusRestoreTimer.Stop();
         statusRestoreTimer.Dispose();
+        walkWatchdogTimer.Stop();
+        walkWatchdogTimer.Dispose();
         reconnectAt = DateTime.MinValue;
         startupTimer.Stop();
         startupTimer.Dispose();

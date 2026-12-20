@@ -13,7 +13,6 @@ sealed class AccountManager : Form
 {
     private readonly Label sessionCount = new Label();
     private readonly Label empty = new Label();
-    private readonly ImageList rowHeight = new ImageList();
     private readonly TextBox username = new TextBox();
     private readonly TextBox password = new TextBox();
     private readonly TextBox mailRecipient = new TextBox();
@@ -21,14 +20,13 @@ sealed class AccountManager : Form
     private readonly CheckBox autoWalk = new CheckBox();
     private readonly CheckBox autoReconnect = new CheckBox();
     private readonly CheckBox remember = new CheckBox();
-    private readonly ListView sessions = new ListView();
+    private readonly SessionListControl sessions = new SessionListControl();
     private readonly ListView savedList = new ListView();
     private readonly Label savedEmpty = new Label();
     private readonly TabControl views = new TabControl();
     private readonly Label feedback = new Label();
     private readonly Dictionary<string, AccountWindow> accounts =
         new Dictionary<string, AccountWindow>(StringComparer.OrdinalIgnoreCase);
-    private readonly HashSet<AccountWindow> checkedAccounts = new HashSet<AccountWindow>();
     private readonly Queue<string> zoneBag = new Queue<string>();
     private readonly Random zoneRng = new Random();
     private Button showSessionBtn;
@@ -477,13 +475,13 @@ sealed class AccountManager : Form
             LinkColor = WorkspaceTheme.Accent, ActiveLinkColor = WorkspaceTheme.Ink,
             Margin = new Padding(8, 0, 0, 0)
         };
-        invertSessionsLink.Click += delegate { InvertSessionsChecked(); };
+        invertSessionsLink.Click += delegate { sessions.InvertChecked(); };
         selectAllSessionsLink = new LinkLabel {
             Text = "全选", AutoSize = true, LinkBehavior = LinkBehavior.HoverUnderline,
             LinkColor = WorkspaceTheme.Accent, ActiveLinkColor = WorkspaceTheme.Ink,
             Margin = new Padding(0)
         };
-        selectAllSessionsLink.Click += delegate { ToggleSelectAllSessions(); };
+        selectAllSessionsLink.Click += delegate { sessions.ToggleSelectAll(); };
         titleRight.Controls.Add(sessionCount);
         titleRight.Controls.Add(invertSessionsLink);
         titleRight.Controls.Add(selectAllSessionsLink);
@@ -502,55 +500,11 @@ sealed class AccountManager : Form
         panel.Controls.Add(content, 0, 1);
 
         sessions.Dock = DockStyle.Fill;
-        sessions.View = View.Details;
-        sessions.FullRowSelect = true;
-        sessions.MultiSelect = false;
-        sessions.HideSelection = false;
-        sessions.ShowItemToolTips = true;
-        sessions.BorderStyle = BorderStyle.None;
-        sessions.HeaderStyle = ColumnHeaderStyle.Clickable;
-        sessions.AccessibleName = "账号会话";
-        sessions.BackColor = WorkspaceTheme.Canvas;
-        sessions.ForeColor = WorkspaceTheme.Ink;
-        sessions.Columns.Add("用户名", 160);
-        sessions.Columns.Add("登录状态", 255);
-        rowHeight.ImageSize = new Size(1, 38);
-        sessions.SmallImageList = rowHeight;
-        sessions.OwnerDraw = true;
-        sessions.DrawColumnHeader += DrawSessionHeader;
-        sessions.DrawSubItem += DrawSessionCell;
-        sessions.Resize += delegate { ResizeSessionColumns(); };
-        sessions.ColumnClick += delegate(object sender, ColumnClickEventArgs e) {
-            if (e.Column == 0) ToggleSelectAllSessions();
-        };
-        sessions.MouseDown += delegate(object sender, MouseEventArgs e) {
-            if (e.Button == MouseButtons.Left && e.X <= 34)
-            {
-                var hit = sessions.HitTest(e.Location);
-                if (hit.Item != null && hit.Item.Tag is AccountWindow)
-                    ToggleAccountChecked((AccountWindow)hit.Item.Tag);
-            }
-        };
-        sessions.DoubleClick += delegate {
-            if (sessions.PointToClient(Cursor.Position).X > 34)
-                ShowSelected();
-        };
-        sessions.KeyDown += delegate(object sender, KeyEventArgs e) {
-            if (e.KeyCode == Keys.Enter && sessions.SelectedItems.Count != 0)
-            {
-                e.SuppressKeyPress = true;
-                ShowSelected();
-            }
-            else if (e.KeyCode == Keys.Space && sessions.SelectedItems.Count != 0)
-            {
-                e.SuppressKeyPress = true;
-                ToggleAccountChecked(SelectedAccount());
-            }
-            else if (e.Control && e.KeyCode == Keys.A && sessions.Items.Count > 0)
-            {
-                e.SuppressKeyPress = true;
-                SetAllSessionsChecked(true);
-            }
+        sessions.Font = Font;
+        sessions.SelectionOrCheckChanged += delegate { UpdateSessionSelectionUi(); };
+        sessions.ItemActivated += delegate { ShowSelected(); };
+        views.SelectedIndexChanged += delegate {
+            if (views.SelectedIndex == 1) sessions.Invalidate();
         };
 
         var actions = new FlowLayoutPanel { Dock = DockStyle.Fill, AutoSize = true, Margin = new Padding(0, 8, 0, 0), WrapContents = false };
@@ -558,7 +512,6 @@ sealed class AccountManager : Form
         logoutSessionBtn = WorkspaceTheme.Button("退出账号", false);
         var compressAll = WorkspaceTheme.Button("一键换矿", true);
         showSessionBtn.Enabled = logoutSessionBtn.Enabled = false;
-        sessions.SelectedIndexChanged += delegate { UpdateSessionSelectionUi(); };
         showSessionBtn.Click += delegate { ShowSelected(); };
         logoutSessionBtn.Click += delegate { LogoutSelectedOrCheckedAccounts(); };
         compressAll.Click += delegate { CompressOreAllAccounts(); };
@@ -624,78 +577,13 @@ sealed class AccountManager : Form
 
     private List<AccountWindow> GetCheckedAccounts()
     {
-        var list = new List<AccountWindow>();
-        foreach (ListViewItem row in sessions.Items)
-        {
-            var window = row.Tag as AccountWindow;
-            if (window != null && checkedAccounts.Contains(window))
-                list.Add(window);
-        }
-        return list;
-    }
-
-    private void InvalidateSessions()
-    {
-        sessions.Invalidate(true);
-        if (sessions.Columns.Count > 0)
-            sessions.Columns[0].Text = "用户名";
-    }
-
-    private void ToggleAccountChecked(AccountWindow window)
-    {
-        if (window == null) return;
-        if (!checkedAccounts.Add(window))
-            checkedAccounts.Remove(window);
-        UpdateSessionSelectionUi();
-        InvalidateSessions();
-    }
-
-    private void SetAllSessionsChecked(bool isChecked)
-    {
-        checkedAccounts.Clear();
-        if (isChecked)
-        {
-            foreach (ListViewItem row in sessions.Items)
-            {
-                var window = row.Tag as AccountWindow;
-                if (window != null) checkedAccounts.Add(window);
-            }
-        }
-        UpdateSessionSelectionUi();
-        InvalidateSessions();
-    }
-
-    private void ToggleSelectAllSessions()
-    {
-        if (sessions.Items.Count == 0) return;
-        bool allChecked = checkedAccounts.Count == sessions.Items.Count;
-        SetAllSessionsChecked(!allChecked);
-    }
-
-    private void InvertSessionsChecked()
-    {
-        if (sessions.Items.Count == 0) return;
-        foreach (ListViewItem row in sessions.Items)
-        {
-            var window = row.Tag as AccountWindow;
-            if (window == null) continue;
-            if (!checkedAccounts.Add(window))
-                checkedAccounts.Remove(window);
-        }
-        UpdateSessionSelectionUi();
-        InvalidateSessions();
+        return sessions.GetCheckedWindows();
     }
 
     private void UpdateSessionSelectionUi()
     {
-        int total = sessions.Items.Count;
-        int checkedCount = 0;
-        foreach (ListViewItem row in sessions.Items)
-        {
-            var window = row.Tag as AccountWindow;
-            if (window != null && checkedAccounts.Contains(window))
-                checkedCount++;
-        }
+        int total = sessions.Count;
+        int checkedCount = sessions.CheckedCount;
         sessionCount.Text = total == 0
             ? "0 个运行中"
             : "已选 " + checkedCount + "/" + total + " · " + CountActiveAccounts() + " 个运行中";
@@ -707,9 +595,9 @@ sealed class AccountManager : Form
         if (invertSessionsLink != null)
             invertSessionsLink.Visible = total > 0;
         if (showSessionBtn != null)
-            showSessionBtn.Enabled = sessions.SelectedItems.Count != 0 || checkedCount > 0;
+            showSessionBtn.Enabled = sessions.SelectedWindow != null || checkedCount > 0;
         if (logoutSessionBtn != null)
-            logoutSessionBtn.Enabled = sessions.SelectedItems.Count != 0 || checkedCount > 0;
+            logoutSessionBtn.Enabled = sessions.SelectedWindow != null || checkedCount > 0;
     }
 
     private void LogoutSelectedOrCheckedAccounts()
@@ -838,156 +726,14 @@ sealed class AccountManager : Form
         };
     }
 
-    private static void DrawCheckBox(Graphics g, Rectangle box, bool isChecked, bool isPartial)
-    {
-        Color fill = (isChecked || isPartial) ? WorkspaceTheme.Accent : WorkspaceTheme.Surface;
-        Color border = (isChecked || isPartial) ? WorkspaceTheme.Accent : Color.FromArgb(182, 190, 210);
-        WorkspaceTheme.PaintShape(g, box, 4, fill, border);
-        if (!isChecked && !isPartial) return;
-
-        var previous = g.SmoothingMode;
-        g.SmoothingMode = SmoothingMode.AntiAlias;
-        using (var pen = new Pen(Color.White, 2f))
-        {
-            pen.StartCap = LineCap.Round;
-            pen.EndCap = LineCap.Round;
-            pen.LineJoin = LineJoin.Round;
-            if (isChecked)
-            {
-                g.DrawLines(pen, new[] {
-                    new Point(box.Left + 3, box.Top + 8),
-                    new Point(box.Left + 6, box.Top + 11),
-                    new Point(box.Left + 12, box.Top + 5)
-                });
-            }
-            else
-            {
-                int midY = box.Top + box.Height / 2;
-                g.DrawLine(pen, box.Left + 4, midY, box.Right - 4, midY);
-            }
-        }
-        g.SmoothingMode = previous;
-    }
-
-    private void DrawSessionHeader(object sender, DrawListViewColumnHeaderEventArgs e)
-    {
-        using (var brush = new SolidBrush(WorkspaceTheme.Header)) e.Graphics.FillRectangle(brush, e.Bounds);
-        using (var pen = new Pen(WorkspaceTheme.Edge))
-            e.Graphics.DrawLine(pen, e.Bounds.Left, e.Bounds.Bottom - 1, e.Bounds.Right, e.Bounds.Bottom - 1);
-        var bounds = Rectangle.Inflate(e.Bounds, -12, 0);
-        if (e.ColumnIndex == 0)
-        {
-            int total = sessions.Items.Count;
-            int checkedCount = 0;
-            foreach (ListViewItem row in sessions.Items)
-            {
-                var window = row.Tag as AccountWindow;
-                if (window != null && checkedAccounts.Contains(window)) checkedCount++;
-            }
-            bool allChecked = total > 0 && checkedCount == total;
-            bool isPartial = checkedCount > 0 && checkedCount < total;
-            var box = new Rectangle(e.Bounds.Left + 10, e.Bounds.Top + (e.Bounds.Height - 16) / 2, 16, 16);
-            DrawCheckBox(e.Graphics, box, allChecked, isPartial);
-            bounds = new Rectangle(e.Bounds.Left + 34, e.Bounds.Top, Math.Max(0, e.Bounds.Width - 40), e.Bounds.Height);
-        }
-        TextRenderer.DrawText(e.Graphics, e.Header.Text, Font, bounds, WorkspaceTheme.Muted,
-            TextFormatFlags.VerticalCenter | TextFormatFlags.SingleLine | TextFormatFlags.EndEllipsis);
-    }
-
-    private void DrawSessionCell(object sender, DrawListViewSubItemEventArgs e)
-    {
-        using (var brush = new SolidBrush(e.Item.Selected ? WorkspaceTheme.Selected : WorkspaceTheme.Canvas)) e.Graphics.FillRectangle(brush, e.Bounds);
-        using (var pen = new Pen(WorkspaceTheme.Edge))
-            e.Graphics.DrawLine(pen, e.Bounds.Left, e.Bounds.Bottom - 1, e.Bounds.Right, e.Bounds.Bottom - 1);
-        var bounds = Rectangle.Inflate(e.Bounds, -12, 0);
-        string value = e.SubItem.Text;
-        Color textColor = WorkspaceTheme.Ink;
-        if (e.ColumnIndex == 0)
-        {
-            var window = e.Item.Tag as AccountWindow;
-            bool isChecked = window != null && checkedAccounts.Contains(window);
-            var box = new Rectangle(e.Bounds.Left + 10, e.Bounds.Top + (e.Bounds.Height - 16) / 2, 16, 16);
-            DrawCheckBox(e.Graphics, box, isChecked, false);
-            bounds = new Rectangle(e.Bounds.Left + 34, e.Bounds.Top, Math.Max(0, e.Bounds.Width - 40), e.Bounds.Height);
-        }
-        else if (e.ColumnIndex == 1)
-        {
-            int split = value.IndexOf(" · ", StringComparison.Ordinal);
-            string label = split < 0 ? value : value.Substring(0, split);
-            int chipWidth = Math.Min(bounds.Width, TextRenderer.MeasureText(label, Font).Width + 13);
-            var chip = new Rectangle(bounds.X, bounds.Y + (bounds.Height - 25) / 2, chipWidth, 25);
-            Color tint, color;
-            StatusColors(value, out tint, out color);
-            WorkspaceTheme.PaintShape(e.Graphics, chip, 7, tint, Color.Transparent);
-            TextRenderer.DrawText(e.Graphics, label, Font, Rectangle.Inflate(chip, -5, 0), color,
-                TextFormatFlags.VerticalCenter | TextFormatFlags.SingleLine | TextFormatFlags.HorizontalCenter | TextFormatFlags.EndEllipsis);
-            if (split < 0) return;
-            value = value.Substring(split + 3);
-            bounds.X += chipWidth + 8;
-            bounds.Width -= chipWidth + 8;
-            if (bounds.Width <= 0) return;
-            textColor = WorkspaceTheme.Muted;
-        }
-        TextRenderer.DrawText(e.Graphics, value, Font, bounds, textColor,
-            TextFormatFlags.VerticalCenter | TextFormatFlags.SingleLine | TextFormatFlags.EndEllipsis);
-        if (e.ColumnIndex == 0 && e.Item.Focused && sessions.Focused)
-        {
-            using (var pen = new Pen(WorkspaceTheme.Accent))
-                e.Graphics.DrawLine(pen, e.Bounds.Left, e.Bounds.Top + 1, e.Bounds.Left, e.Bounds.Bottom - 2);
-        }
-    }
-
-    private static void StatusColors(string status, out Color background, out Color foreground)
-    {
-        if (status.StartsWith("已登录", StringComparison.Ordinal))
-        {
-            background = Color.FromArgb(227, 247, 238);
-            foreground = Color.FromArgb(14, 91, 64);
-        }
-        else if (status.Contains("失败") || status.Contains("已登录"))
-        {
-            background = Color.FromArgb(253, 234, 238);
-            foreground = WorkspaceTheme.Alert;
-        }
-        else if (status.Contains("断开"))
-        {
-            background = WorkspaceTheme.Header;
-            foreground = WorkspaceTheme.Muted;
-        }
-        else
-        {
-            background = Color.FromArgb(235, 235, 254);
-            foreground = WorkspaceTheme.Accent;
-        }
-    }
-
     private void RefreshSessions()
     {
-        bool hasSessions = sessions.Items.Count != 0;
+        bool hasSessions = sessions.Count != 0;
         sessions.Visible = hasSessions;
         empty.Visible = !hasSessions;
         sessions.TabStop = hasSessions;
         UpdateSessionSelectionUi();
-        ResizeSessionColumns();
-        InvalidateSessions();
-    }
-
-    private void ResizeSessionColumns()
-    {
-        int width = sessions.Width;
-        if (sessions.Items.Count * rowHeight.ImageSize.Height + 24 > sessions.Height)
-            width -= SystemInformation.VerticalScrollBarWidth;
-        int usernameWidth = Math.Max(130, width / 3);
-        sessions.BeginUpdate();
-        sessions.Columns[0].Width = usernameWidth;
-        sessions.Columns[1].Width = Math.Max(0, width - usernameWidth);
-        sessions.EndUpdate();
-    }
-
-    protected override void Dispose(bool disposing)
-    {
-        if (disposing) rowHeight.Dispose();
-        base.Dispose(disposing);
+        sessions.Invalidate();
     }
 
 
@@ -1018,8 +764,7 @@ sealed class AccountManager : Form
             if (!existing.Ended)
             {
                 ShowFeedback(name + " 已启动 · " + (existing.SessionStatus.StartsWith("已登录") ? "此账号已登录" : existing.SessionStatus), true);
-                foreach (ListViewItem row in sessions.Items)
-                    if (ReferenceEquals(row.Tag, existing)) row.Selected = true;
+                sessions.SelectAccount(existing);
                 return;
             }
         }
@@ -1078,18 +823,13 @@ sealed class AccountManager : Form
         }
         string pendingSave = saveOnSuccess ? secret : null;
         var window = new AccountWindow(name, secret, autoWalk.Checked, autoReconnect.Checked, NextRandomZone);
-        var item = new ListViewItem(new[] { name, window.SessionStatus }) { Tag = window };
-        item.ToolTipText = window.SessionStatus;
         accounts.Add(name, window);
-        checkedAccounts.Add(window);
-        sessions.Items.Add(item);
-        item.Selected = true;
+        sessions.AddAccount(window, true, true);
         RefreshSessions();
         window.SessionChanged += delegate {
-            if (IsDisposed || Disposing || item.ListView == null) return;
-            item.SubItems[1].Text = window.SessionStatus;
-            item.ToolTipText = window.SessionStatus;
-            sessions.Invalidate();
+            if (IsDisposed || Disposing) return;
+            sessions.NotifyItemChanged(window);
+            UpdateSessionSelectionUi();
             if (window.Ended) RefreshSessions();
             if (pendingSave != null && window.SessionStatus.StartsWith("已登录", StringComparison.Ordinal))
             {
@@ -1109,9 +849,8 @@ sealed class AccountManager : Form
         };
         window.FormClosed += delegate {
             pendingSave = null;
-            checkedAccounts.Remove(window);
             accounts.Remove(name);
-            sessions.Items.Remove(item);
+            sessions.RemoveAccount(window);
             RefreshSessions();
         };
         if (show)
@@ -1243,7 +982,7 @@ sealed class AccountManager : Form
 
     private AccountWindow SelectedAccount()
     {
-        return sessions.SelectedItems.Count == 0 ? null : (AccountWindow)sessions.SelectedItems[0].Tag;
+        return sessions.SelectedWindow;
     }
 
     private void ShowSelected()

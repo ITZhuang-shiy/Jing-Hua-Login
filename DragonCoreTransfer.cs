@@ -20,8 +20,12 @@ class DragonCoreTransfer : ChatBot
     private DateTime loginDeadline;
     private DateTime sendAt;
     private DateTime responseDeadline;
+    private DateTime confirmAt;
+    private DateTime confirmDeadline;
     private bool loginIssued;
     private bool sent;
+    private bool transferring;
+    private bool respawnedAfterSend;
     private bool finished;
 
     public override void Initialize()
@@ -30,6 +34,7 @@ class DragonCoreTransfer : ChatBot
             GetServerPort() != 25565)
         {
             finished = true;
+            UnloadBot();
             return;
         }
 
@@ -69,27 +74,59 @@ class DragonCoreTransfer : ChatBot
         return list.ToArray();
     }
 
+    public override void OnRespawn()
+    {
+        if (finished || !sent)
+            return;
+
+        respawnedAfterSend = true;
+        transferring = true;
+        DateTime now = DateTime.UtcNow;
+        if (confirmDeadline == default(DateTime))
+            confirmDeadline = now.AddSeconds(5);
+        // Wait briefly after BungeeCord subserver switch (and McClient.ClearTasks) before confirming.
+        DateTime settle = now.AddMilliseconds(800);
+        if (confirmAt == default(DateTime) || settle < confirmAt)
+            confirmAt = settle;
+    }
+
     public override void GetText(string text)
     {
         if (finished)
             return;
 
         string message = StripColor(GetVerbatim(text)).Trim();
-        if (loginIssued && !sent && sendAt == default(DateTime) && DateTime.UtcNow <= loginDeadline &&
+        if (loginIssued && !sent && !transferring && sendAt == default(DateTime) && DateTime.UtcNow <= loginDeadline &&
             (message.StartsWith("[玩家系统] 已成功登录", StringComparison.Ordinal) ||
              message.StartsWith("[玩家系统] 你已经登陆过了", StringComparison.Ordinal)))
         {
             sendAt = DateTime.UtcNow.AddMilliseconds(700);
         }
 
-        if (sent && message.Contains("正在传送至服务器") && message.Contains(currentTarget))
+        if (sent && !transferring && message.Contains("正在传送至服务器") && message.Contains(currentTarget))
         {
-            finished = true;
-            LogToConsole("DC_TRANSFER_CONFIRMED " + currentTarget);
+            transferring = true;
+            DateTime now = DateTime.UtcNow;
+            confirmDeadline = now.AddSeconds(5);
+            if (respawnedAfterSend)
+                confirmAt = now.AddMilliseconds(600);
             return;
         }
 
-        if (sent && (message.Contains("人数已满") || message.Contains("服务器已满") || message.Contains("未开放") || message.Contains("维护中")))
+        if (sent && message.Contains("同步已完成"))
+        {
+            transferring = true;
+            DateTime now = DateTime.UtcNow;
+            if (confirmDeadline == default(DateTime))
+                confirmDeadline = now.AddSeconds(5);
+            DateTime settle = now.AddMilliseconds(500);
+            if (confirmAt == default(DateTime) || settle < confirmAt)
+                confirmAt = settle;
+            return;
+        }
+
+        if (sent && !transferring &&
+            (message.Contains("人数已满") || message.Contains("服务器已满") || message.Contains("未开放") || message.Contains("维护中")))
         {
             TryNextTargetOrFail();
         }
@@ -110,6 +147,18 @@ class DragonCoreTransfer : ChatBot
             return;
         }
 
+        if (transferring)
+        {
+            if ((confirmAt != default(DateTime) && now >= confirmAt) ||
+                (confirmDeadline != default(DateTime) && now >= confirmDeadline))
+            {
+                finished = true;
+                LogToConsole("DC_TRANSFER_CONFIRMED " + currentTarget);
+                UnloadBot();
+            }
+            return;
+        }
+
         if (!sent && sendAt != default(DateTime) && now >= sendAt)
         {
             RequestCurrentTarget();
@@ -122,6 +171,7 @@ class DragonCoreTransfer : ChatBot
         {
             finished = true;
             LogToConsole("DC_TRANSFER_NO_LOGIN_CONFIRMATION");
+            UnloadBot();
         }
     }
 
@@ -145,6 +195,7 @@ class DragonCoreTransfer : ChatBot
         {
             finished = true;
             LogToConsole("DC_TRANSFER_SEND_FAILED");
+            UnloadBot();
         }
     }
 
@@ -154,6 +205,10 @@ class DragonCoreTransfer : ChatBot
         {
             targetIndex++;
             sent = false;
+            transferring = false;
+            respawnedAfterSend = false;
+            confirmAt = default(DateTime);
+            confirmDeadline = default(DateTime);
             sendAt = DateTime.UtcNow.AddMilliseconds(900);
             LogToConsole("DC_TRANSFER_RETRY " + candidateTargets[targetIndex]);
         }
@@ -161,6 +216,7 @@ class DragonCoreTransfer : ChatBot
         {
             finished = true;
             LogToConsole("DC_TRANSFER_NO_CONFIRMATION");
+            UnloadBot();
         }
     }
 
