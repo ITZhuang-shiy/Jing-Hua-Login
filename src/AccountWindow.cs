@@ -23,6 +23,7 @@ sealed class AccountWindow : Form
     private readonly bool autoWalkEnabled;
     private readonly bool autoReconnectEnabled;
     private readonly Func<string> zoneAllocator;
+    private readonly Action<AccountWindow> reconnectSlotRequester;
     private readonly System.Windows.Forms.Timer startupTimer = new System.Windows.Forms.Timer();
     private readonly System.Windows.Forms.Timer reconnectTimer = new System.Windows.Forms.Timer();
     private readonly System.Windows.Forms.Timer statusRestoreTimer = new System.Windows.Forms.Timer();
@@ -58,12 +59,14 @@ sealed class AccountWindow : Form
     private bool started;
     internal bool Ended { get; private set; }
     internal bool IsInTargetServer { get; private set; }
+    internal bool QueuedForLogin { get; private set; }
     internal bool WaitingReconnect { get { return reconnectAt != DateTime.MinValue; } }
     internal string AccountName { get; private set; }
     internal string SessionStatus { get { return status.Text; } }
     internal event EventHandler SessionChanged;
 
-    public AccountWindow(string accountName, string password, bool walk, bool reconnect = true, Func<string> nextZone = null)
+    public AccountWindow(string accountName, string password, bool walk, bool reconnect = true,
+        Func<string> nextZone = null, Action<AccountWindow> onRequestReconnectSlot = null)
     {
         AccountName = accountName;
         loginPassword = password;
@@ -71,6 +74,7 @@ sealed class AccountWindow : Form
         autoWalkEnabled = walk;
         autoReconnectEnabled = reconnect;
         zoneAllocator = nextZone;
+        reconnectSlotRequester = onRequestReconnectSlot;
         Text = "MCC · " + accountName;
         Width = 880;
         Height = 620;
@@ -126,7 +130,7 @@ sealed class AccountWindow : Form
         layout.Controls.Add(WorkspaceTheme.Card(logBody), 0, 1);
         Controls.Add(layout);
 
-        Shown += delegate { StartMcc(); };
+        Shown += delegate { if (!QueuedForLogin) StartMcc(); };
         startupTimer.Interval = 35000;
         startupTimer.Tick += delegate { HandleStartupTimeout(); };
         reconnectTimer.Interval = 1000;
@@ -207,7 +211,18 @@ sealed class AccountWindow : Form
         TimeSpan remaining = reconnectAt - DateTime.UtcNow;
         if (remaining <= TimeSpan.Zero)
         {
-            ReconnectNow();
+            if (reconnectSlotRequester != null)
+            {
+                reconnectTimer.Stop();
+                reconnectAt = DateTime.MinValue;
+                QueuedForLogin = true;
+                SetStatus("排队等待 · 等待前批进考古区");
+                reconnectSlotRequester(this);
+            }
+            else
+            {
+                ReconnectNow();
+            }
             return;
         }
         SetStatus(ShortDisconnectLabel(disconnectReason) + " · " + FormatReconnectCountdown(remaining) + "后重连");
@@ -392,7 +407,32 @@ sealed class AccountWindow : Form
         Owner = owner;
         // The window handle receives process events while the session stays hidden.
         CreateHandle();
+        QueuedForLogin = false;
         StartMcc();
+    }
+
+    internal void PrepareQueuedInBackground(Form owner, int queuePosition)
+    {
+        Owner = owner;
+        CreateHandle();
+        QueuedForLogin = true;
+        SetQueuedStatus(queuePosition);
+    }
+
+    internal void SetQueuedStatus(int queuePosition)
+    {
+        if (!QueuedForLogin || closing || IsDisposed) return;
+        SetStatus("排队等待 · 等待前批进考古区 (第 " + queuePosition + " 位)");
+    }
+
+    internal void LaunchFromQueue()
+    {
+        if (closing || IsDisposed || Ended) return;
+        QueuedForLogin = false;
+        if (started)
+            ReconnectNow();
+        else
+            StartMcc();
     }
 
     internal static string BuildConfiguration(string username)

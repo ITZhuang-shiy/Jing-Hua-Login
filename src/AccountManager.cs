@@ -11,6 +11,9 @@ using System.Windows.Forms;
 
 sealed class AccountManager : Form
 {
+    internal const int MaxConcurrentLobbyLogins = 3;
+    private static readonly TimeSpan LobbyReleaseCooldown = TimeSpan.FromMilliseconds(2000);
+    private static readonly TimeSpan LaunchStaggerDelay = TimeSpan.FromMilliseconds(700);
     private readonly Label sessionCount = new Label();
     private readonly Label empty = new Label();
     private readonly TextBox username = new TextBox();
@@ -27,6 +30,11 @@ sealed class AccountManager : Form
     private readonly Label feedback = new Label();
     private readonly Dictionary<string, AccountWindow> accounts =
         new Dictionary<string, AccountWindow>(StringComparer.OrdinalIgnoreCase);
+    private readonly List<AccountWindow> loginQueue = new List<AccountWindow>();
+    private readonly HashSet<AccountWindow> lobbyActive = new HashSet<AccountWindow>();
+    private readonly List<DateTime> lobbyCooldownUntil = new List<DateTime>();
+    private readonly System.Windows.Forms.Timer loginQueueTimer = new System.Windows.Forms.Timer();
+    private DateTime nextLaunchAllowedAt = DateTime.MinValue;
     private readonly Queue<string> zoneBag = new Queue<string>();
     private readonly Random zoneRng = new Random();
     private Button showSessionBtn;
@@ -271,6 +279,8 @@ sealed class AccountManager : Form
             ShowFeedback("无法读取本地账号列表，仍可手动登录。", true);
         }
         RefreshSavedAccounts();
+        loginQueueTimer.Interval = 300;
+        loginQueueTimer.Tick += delegate { ProcessLoginQueue(); };
         Shown += delegate {
             username.Focus();
             if (cleanedOrphansOnStart > 0)
@@ -774,7 +784,13 @@ sealed class AccountManager : Form
 
         password.Clear();
         if (StartAccount(name, secret, true, remember.Checked))
-            ShowFeedback(name + " 正在连接", false);
+        {
+            AccountWindow startedWindow;
+            bool isQueued = accounts.TryGetValue(name, out startedWindow) && startedWindow.QueuedForLogin;
+            ShowFeedback(isQueued
+                ? name + " 已加入登录队列（每批最多 3 个同时进大厅，进考古区后自动登录）。"
+                : name + " 正在连接", false);
+        }
     }
 
     private bool ReadForm(out string name, out string secret)
@@ -813,6 +829,69 @@ sealed class AccountManager : Form
         return zoneBag.Dequeue();
     }
 
+    private void EnqueueForLobbyLogin(AccountWindow window)
+    {
+        if (window == null || window.IsDisposed || window.Ended) return;
+        if (!lobbyActive.Contains(window) && !loginQueue.Contains(window))
+            loginQueue.Add(window);
+        ProcessLoginQueue();
+    }
+
+    internal void ProcessLoginQueue()
+    {
+        if (IsDisposed || Disposing) return;
+        DateTime now = DateTime.UtcNow;
+
+        if (lobbyActive.Count > 0)
+        {
+            var released = new List<AccountWindow>();
+            foreach (var w in lobbyActive)
+            {
+                if (w.IsDisposed || w.Ended || w.WaitingReconnect || w.IsInTargetServer)
+                    released.Add(w);
+            }
+            for (int i = 0; i < released.Count; i++)
+            {
+                var w = released[i];
+                lobbyActive.Remove(w);
+                TimeSpan cd = w.IsInTargetServer ? LobbyReleaseCooldown : TimeSpan.FromMilliseconds(1000);
+                lobbyCooldownUntil.Add(now + cd);
+            }
+        }
+
+        for (int i = lobbyCooldownUntil.Count - 1; i >= 0; i--)
+        {
+            if (lobbyCooldownUntil[i] <= now)
+                lobbyCooldownUntil.RemoveAt(i);
+        }
+
+        for (int i = loginQueue.Count - 1; i >= 0; i--)
+        {
+            var w = loginQueue[i];
+            if (w == null || w.IsDisposed || w.Ended)
+                loginQueue.RemoveAt(i);
+        }
+
+        while (loginQueue.Count > 0 &&
+            (lobbyActive.Count + lobbyCooldownUntil.Count) < MaxConcurrentLobbyLogins &&
+            now >= nextLaunchAllowedAt)
+        {
+            AccountWindow next = loginQueue[0];
+            loginQueue.RemoveAt(0);
+            lobbyActive.Add(next);
+            nextLaunchAllowedAt = now + LaunchStaggerDelay;
+            next.LaunchFromQueue();
+            now = DateTime.UtcNow;
+        }
+
+        for (int i = 0; i < loginQueue.Count; i++)
+            loginQueue[i].SetQueuedStatus(i + 1);
+
+        bool needTimer = loginQueue.Count > 0 || lobbyCooldownUntil.Count > 0;
+        if (needTimer && !loginQueueTimer.Enabled) loginQueueTimer.Start();
+        else if (!needTimer && loginQueueTimer.Enabled) loginQueueTimer.Stop();
+    }
+
     private bool StartAccount(string name, string secret, bool show, bool saveOnSuccess)
     {
         AccountWindow existing;
@@ -822,7 +901,7 @@ sealed class AccountManager : Form
             existing.Shutdown();
         }
         string pendingSave = saveOnSuccess ? secret : null;
-        var window = new AccountWindow(name, secret, autoWalk.Checked, autoReconnect.Checked, NextRandomZone);
+        var window = new AccountWindow(name, secret, autoWalk.Checked, autoReconnect.Checked, NextRandomZone, EnqueueForLobbyLogin);
         accounts.Add(name, window);
         sessions.AddAccount(window, true, true);
         RefreshSessions();
@@ -830,6 +909,8 @@ sealed class AccountManager : Form
             if (IsDisposed || Disposing) return;
             sessions.NotifyItemChanged(window);
             UpdateSessionSelectionUi();
+            if (lobbyActive.Contains(window) && (window.IsInTargetServer || window.Ended || window.WaitingReconnect))
+                ProcessLoginQueue();
             if (window.Ended) RefreshSessions();
             if (pendingSave != null && window.SessionStatus.StartsWith("已登录", StringComparison.Ordinal))
             {
@@ -849,16 +930,21 @@ sealed class AccountManager : Form
         };
         window.FormClosed += delegate {
             pendingSave = null;
+            loginQueue.Remove(window);
+            if (lobbyActive.Remove(window))
+                lobbyCooldownUntil.Add(DateTime.UtcNow.AddMilliseconds(1000));
             accounts.Remove(name);
             sessions.RemoveAccount(window);
             RefreshSessions();
+            ProcessLoginQueue();
         };
+        window.PrepareQueuedInBackground(this, loginQueue.Count + 1);
         if (show)
         {
             views.SelectedIndex = 1;
             window.ShowSession(this);
         }
-        else window.StartInBackground(this);
+        EnqueueForLobbyLogin(window);
         return true;
     }
 
@@ -881,7 +967,9 @@ sealed class AccountManager : Form
             else if (StartAccount(name, savedAccounts[name], false, false)) started++;
         }
 
-        string result = "已启动 " + started + " 个账号";
+        string result = loginQueue.Count > 0
+            ? "已启动/排队 " + started + " 个账号（每批最多 3 个进大厅，进考古区后自动继续下一轮）"
+            : "已启动 " + started + " 个账号";
         if (active > 0) result += "，跳过 " + active + " 个运行中的账号";
         ShowFeedback(result + "。", started == 0);
         if (started > 0) views.SelectedIndex = 1;
@@ -1001,6 +1089,13 @@ sealed class AccountManager : Form
     {
         base.OnFormClosing(e);
         if (!e.Cancel)
+        {
+            loginQueueTimer.Stop();
+            loginQueueTimer.Dispose();
+            loginQueue.Clear();
+            lobbyActive.Clear();
+            lobbyCooldownUntil.Clear();
             foreach (var window in new List<AccountWindow>(accounts.Values)) window.Shutdown();
+        }
     }
 }

@@ -15,8 +15,8 @@ using System.Threading.Tasks;
 using System.Web.Script.Serialization;
 using System.Windows.Forms;
 
-[assembly: AssemblyVersion("1.8.0.0")]
-[assembly: AssemblyFileVersion("1.8.0.0")]
+[assembly: AssemblyVersion("1.9.0.0")]
+[assembly: AssemblyFileVersion("1.9.0.0")]
 
 internal sealed class ReleaseInfo
 {
@@ -32,7 +32,7 @@ internal sealed class ReleaseInfo
 
 internal static class AppUpdater
 {
-    internal const string CurrentVersion = "1.8.0";
+    internal const string CurrentVersion = "1.9.0";
     internal const string RepoConfigFileName = "update-repo.txt";
     // 发布者可直接改成自己的 "用户名/仓库名"，或在程序同目录的 update-repo.txt 中填写
     internal const string DefaultGitHubRepo = "ITZhuang-shiy/Jing-Hua-Login";
