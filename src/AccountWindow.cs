@@ -28,6 +28,8 @@ sealed class AccountWindow : Form
     private readonly System.Windows.Forms.Timer statusRestoreTimer = new System.Windows.Forms.Timer();
     private readonly System.Windows.Forms.Timer walkWatchdogTimer = new System.Windows.Forms.Timer();
     private int walkScriptRetries;
+    private bool walkGuardianLoaded;
+    private DateTime lastAutoReloginAt;
     private readonly object pendingLock = new object();
     private readonly Queue<string> pendingLines = new Queue<string>();
     private readonly Queue<string> logHistory = new Queue<string>();
@@ -250,6 +252,7 @@ sealed class AccountWindow : Form
         statusRestoreTimer.Stop();
         walkWatchdogTimer.Stop();
         walkScriptRetries = 0;
+        walkGuardianLoaded = false;
         reconnectAt = DateTime.MinValue;
         currentZoneLabel = "考古区";
         steadyStatus = "已登录 · 考古区";
@@ -333,6 +336,7 @@ sealed class AccountWindow : Form
                 statusRestoreTimer.Stop();
                 walkWatchdogTimer.Stop();
                 walkScriptRetries = 0;
+                walkGuardianLoaded = false;
                 currentZoneLabel = "考古区";
                 steadyStatus = "已登录 · 考古区";
                 string reason = duplicate ? "此账号已登录" :
@@ -397,7 +401,7 @@ sealed class AccountWindow : Form
             throw new ArgumentException("无效用户名", "username");
         return "[Main.General]\nAccount = { Login = \"" + username + "\", Password = \"-\" }\n"
             + "Server = { Host = \"" + ServerHost + "\", Port = " + ServerPort + " }\n"
-            + "[Main.Advanced]\nMinecraftVersion = \"1.12.2\"\nTerrainAndMovements = false\nInventoryHandling = true\nEntityHandling = true\n"
+            + "[Main.Advanced]\nMinecraftVersion = \"1.12.2\"\nTerrainAndMovements = false\nInventoryHandling = true\nEntityHandling = true\nAutoRespawn = true\n"
             + "ExitOnFailure = true\nEnableSentry = false\nSessionCache = \"none\"\n"
             + "[ChatBot.ScriptScheduler]\nEnabled = true\n"
             + "[[ChatBot.ScriptScheduler.TaskList]]\nTask_Name = \"DragonCoreTransfer\"\n"
@@ -430,6 +434,7 @@ sealed class AccountWindow : Form
         }
 
         compressing = true;
+        SetWalkPaused(true);
         SetStatus("已登录 · 正在回城换矿…");
         WriteInput("/script CompressOre.cs");
         return true;
@@ -477,9 +482,25 @@ sealed class AccountWindow : Form
         }
 
         mailing = true;
+        SetWalkPaused(true);
         SetStatus("已登录 · 正在邮寄给 " + recipient.Trim() + "…");
         WriteInput("/script MailItems.cs");
         return true;
+    }
+
+    private void SetWalkPaused(bool paused)
+    {
+        string currentTemp = temp;
+        if (string.IsNullOrEmpty(currentTemp)) return;
+        string flagPath = Path.Combine(currentTemp, "walk-pause.flag");
+        try
+        {
+            if (paused)
+                File.WriteAllText(flagPath, "1", Encoding.ASCII);
+            else if (File.Exists(flagPath))
+                File.Delete(flagPath);
+        }
+        catch { }
     }
 
     private bool IsChildExited()
@@ -649,6 +670,15 @@ sealed class AccountWindow : Form
                 WriteInput("/send /login " + login);
             }
         }
+        if (joined && pendingPassword == null && !authFailed && !duplicate &&
+            !string.IsNullOrEmpty(loginPassword) &&
+            message.StartsWith("[玩家系统]", StringComparison.Ordinal) &&
+            message.Contains("/login") &&
+            (DateTime.UtcNow - lastAutoReloginAt).TotalSeconds >= 15)
+        {
+            lastAutoReloginAt = DateTime.UtcNow;
+            WriteInput("/send /login " + loginPassword);
+        }
         if (message.StartsWith("[玩家系统] 已成功登录", StringComparison.Ordinal) ||
             message.StartsWith("[玩家系统] 你已经登陆过了", StringComparison.Ordinal))
             SetStatus("已登录 · 正在分配" + currentZoneLabel);
@@ -697,16 +727,18 @@ sealed class AccountWindow : Form
         if (line.Contains("MCC_ORE_DONE"))
         {
             compressing = false;
+            SetWalkPaused(false);
             int idx = line.IndexOf("MCC_ORE_DONE", StringComparison.Ordinal);
             string summary = line.Substring(idx + "MCC_ORE_DONE".Length).Trim();
             SetStatus(summary.Length > 0 ? "已登录 · " + summary : "已登录 · 换矿完成");
             ScheduleStatusRestore();
-            if (autoWalkEnabled)
+            if (autoWalkEnabled && !walkGuardianLoaded)
                 StartAutoWalk(false);
         }
         if (line.Contains("MCC_ORE_FAILED"))
         {
             compressing = false;
+            SetWalkPaused(false);
             int idx = line.IndexOf("MCC_ORE_FAILED", StringComparison.Ordinal);
             string detail = line.Substring(idx + "MCC_ORE_FAILED".Length).Trim();
             SetStatus(detail.Length > 0 ? "已登录 · 换矿失败(" + detail + ")" : "已登录 · 换矿失败");
@@ -722,6 +754,7 @@ sealed class AccountWindow : Form
         if (line.Contains("MCC_MAIL_DONE"))
         {
             mailing = false;
+            SetWalkPaused(false);
             var m = Regex.Match(line, @"mails=(\d+)\s+items=(\d+)");
             SetStatus(m.Success
                 ? "已登录 · 已邮寄 " + m.Groups[1].Value + " 封 (" + m.Groups[2].Value + " 个)"
@@ -731,33 +764,73 @@ sealed class AccountWindow : Form
         if (line.Contains("MCC_MAIL_NO_ITEMS"))
         {
             mailing = false;
+            SetWalkPaused(false);
             SetStatus("已登录 · 储物空间与背包均无匹配物品");
             ScheduleStatusRestore();
         }
         if (line.Contains("MCC_MAIL_SKIP_SELF"))
         {
             mailing = false;
+            SetWalkPaused(false);
             SetStatus("已登录 · 跳过收件人本人");
             ScheduleStatusRestore();
         }
         if (line.Contains("MCC_MAIL_FAILED"))
         {
             mailing = false;
+            SetWalkPaused(false);
             int idx = line.IndexOf("MCC_MAIL_FAILED", StringComparison.Ordinal);
             string detail = line.Substring(idx + "MCC_MAIL_FAILED".Length).Trim();
             SetStatus(detail.Length > 0 ? "已登录 · 邮寄失败(" + detail + ")" : "已登录 · 邮寄失败");
             ScheduleStatusRestore();
         }
-        if (line.Contains("MCC_AUTO_WALK_LOADED")) walkWatchdogTimer.Stop();
+        if (line.Contains("MCC_AUTO_WALK_LOADED"))
+        {
+            walkGuardianLoaded = true;
+            walkWatchdogTimer.Stop();
+        }
         if (line.Contains("MCC_AUTO_WALK_STARTED"))
         {
             walkWatchdogTimer.Stop();
             SetStatus("已登录 · " + currentZoneLabel + " · 正在前往挂机点");
         }
+        if (line.Contains("MCC_AUTO_WALK_VERIFYING"))
+        {
+            walkWatchdogTimer.Stop();
+            SetStatus("已登录 · " + currentZoneLabel + " · 核实挂机点坐标…");
+        }
         if (line.Contains("MCC_AUTO_WALK_RETRY"))
         {
             walkWatchdogTimer.Stop();
             SetStatus("已登录 · " + currentZoneLabel + " · 重新寻路前往挂机点");
+        }
+        if (line.Contains("MCC_AUTO_WALK_DRIFTED"))
+        {
+            walkWatchdogTimer.Stop();
+            steadyStatus = "已登录 · " + currentZoneLabel;
+            SetStatus("已登录 · " + currentZoneLabel + " · 偏离挂机点，正在返回…");
+        }
+        if (line.Contains("MCC_AUTO_WALK_DEATH"))
+        {
+            walkWatchdogTimer.Stop();
+            steadyStatus = "已登录 · " + currentZoneLabel;
+            SetStatus("已登录 · " + currentZoneLabel + " · 角色死亡，正在复活返回…");
+        }
+        if (line.Contains("MCC_AUTO_WALK_REJOINING"))
+        {
+            walkWatchdogTimer.Stop();
+            string zone = ExtractZoneAfter(line, "MCC_AUTO_WALK_REJOINING");
+            if (zone.Length > 0) currentZoneLabel = ShortZoneLabel(zone);
+            steadyStatus = "已登录 · " + currentZoneLabel;
+            SetStatus("已登录 · 掉回大厅，正重进" + currentZoneLabel + "…");
+        }
+        if (line.Contains("MCC_AUTO_WALK_REJOINED"))
+        {
+            walkWatchdogTimer.Stop();
+            string zone = ExtractZoneAfter(line, "MCC_AUTO_WALK_REJOINED");
+            if (zone.Length > 0) currentZoneLabel = ShortZoneLabel(zone);
+            steadyStatus = "已登录 · " + currentZoneLabel;
+            SetStatus("已登录 · " + currentZoneLabel + " · 等待地形");
         }
         if (line.Contains("MCC_AUTO_WALK_ARRIVED"))
         {
@@ -773,17 +846,20 @@ sealed class AccountWindow : Form
         if (line.Contains("MCC_AUTO_WALK_STOPPED"))
         {
             walkWatchdogTimer.Stop();
-            SetStatus("已登录 · " + currentZoneLabel + " · 自动走路已停止");
+            steadyStatus = "已登录 · " + currentZoneLabel;
+            SetStatus("已登录 · " + currentZoneLabel + " · 寻路受阻，60秒后重试");
         }
         if (line.Contains("MCC_AUTO_WALK_NO_PATH"))
         {
             walkWatchdogTimer.Stop();
-            SetStatus("已登录 · " + currentZoneLabel + " · 未找到可步行路线");
+            steadyStatus = "已登录 · " + currentZoneLabel;
+            SetStatus("已登录 · " + currentZoneLabel + " · 暂未找到路线，60秒后重试");
         }
         if (line.Contains("MCC_AUTO_WALK_NO_TERRAIN"))
         {
             walkWatchdogTimer.Stop();
-            SetStatus("已登录 · " + currentZoneLabel + " · 等待区块超时");
+            steadyStatus = "已登录 · " + currentZoneLabel;
+            SetStatus("已登录 · " + currentZoneLabel + " · 等待区块超时，60秒后重试");
         }
     }
 
