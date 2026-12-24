@@ -26,6 +26,10 @@ sealed class AccountManager : Form
     private readonly SessionListControl sessions = new SessionListControl();
     private readonly ListView savedList = new ListView();
     private readonly Label savedEmpty = new Label();
+    private readonly Label savedCount = new Label();
+    private LinkLabel selectAllSavedLink;
+    private LinkLabel clearAllSavedLink;
+    private bool updatingSavedChecks;
     private readonly TabControl views = new TabControl();
     private readonly Label feedback = new Label();
     private readonly Dictionary<string, AccountWindow> accounts =
@@ -422,7 +426,33 @@ sealed class AccountManager : Form
         panel.RowStyles.Add(new RowStyle(SizeType.Absolute, 42));
         panel.RowStyles.Add(new RowStyle(SizeType.Percent, 100));
         panel.RowStyles.Add(new RowStyle(SizeType.Absolute, 50));
-        panel.Controls.Add(Caption("勾选账号，一键登录", 14, FontStyle.Bold, WorkspaceTheme.Ink), 0, 0);
+        var savedHeader = new Panel { Dock = DockStyle.Fill, Margin = Padding.Empty };
+        savedHeader.Controls.Add(Caption("勾选账号，一键登录", 14, FontStyle.Bold, WorkspaceTheme.Ink));
+        var savedHeaderRight = new FlowLayoutPanel {
+            Dock = DockStyle.Right, AutoSize = true, FlowDirection = FlowDirection.RightToLeft,
+            WrapContents = false, Margin = Padding.Empty, Padding = new Padding(0, 4, 0, 0),
+            BackColor = Color.Transparent
+        };
+        savedCount.AutoSize = true;
+        savedCount.Margin = new Padding(10, 0, 0, 0);
+        savedCount.ForeColor = WorkspaceTheme.Muted;
+        clearAllSavedLink = new LinkLabel {
+            Text = "取消全选", AutoSize = true, LinkBehavior = LinkBehavior.HoverUnderline,
+            LinkColor = WorkspaceTheme.Accent, ActiveLinkColor = WorkspaceTheme.Ink,
+            Margin = new Padding(8, 0, 0, 0)
+        };
+        clearAllSavedLink.Click += delegate { SetAllSavedChecked(false); };
+        selectAllSavedLink = new LinkLabel {
+            Text = "全选", AutoSize = true, LinkBehavior = LinkBehavior.HoverUnderline,
+            LinkColor = WorkspaceTheme.Accent, ActiveLinkColor = WorkspaceTheme.Ink,
+            Margin = new Padding(0)
+        };
+        selectAllSavedLink.Click += delegate { SetAllSavedChecked(true); };
+        savedHeaderRight.Controls.Add(savedCount);
+        savedHeaderRight.Controls.Add(clearAllSavedLink);
+        savedHeaderRight.Controls.Add(selectAllSavedLink);
+        savedHeader.Controls.Add(savedHeaderRight);
+        panel.Controls.Add(savedHeader, 0, 0);
 
         savedList.Dock = DockStyle.Fill;
         savedList.View = View.Details;
@@ -437,6 +467,14 @@ sealed class AccountManager : Form
         savedList.AccessibleName = "已保存账号";
         savedList.Columns.Add("用户名", 250);
         savedList.Resize += delegate { ResizeSavedColumn(); };
+        savedList.ItemChecked += delegate { if (!updatingSavedChecks) UpdateSavedSelectionUi(); };
+        savedList.KeyDown += delegate(object sender, KeyEventArgs e) {
+            if (e.Control && e.KeyCode == Keys.A && savedList.Items.Count > 0)
+            {
+                e.SuppressKeyPress = true;
+                SetAllSavedChecked(true);
+            }
+        };
         var savedContent = new Panel { Dock = DockStyle.Fill, Margin = Padding.Empty, BackColor = WorkspaceTheme.Canvas };
         savedContent.Controls.Add(savedList);
         savedEmpty.Dock = DockStyle.Fill;
@@ -1038,19 +1076,63 @@ sealed class AccountManager : Form
             error is CryptographicException || error is InvalidDataException;
     }
 
+    private void SetAllSavedChecked(bool isChecked)
+    {
+        if (savedList.Items.Count == 0) return;
+        updatingSavedChecks = true;
+        savedList.BeginUpdate();
+        try
+        {
+            foreach (ListViewItem row in savedList.Items)
+                row.Checked = isChecked;
+        }
+        finally
+        {
+            savedList.EndUpdate();
+            updatingSavedChecks = false;
+        }
+        UpdateSavedSelectionUi();
+    }
+
+    private void UpdateSavedSelectionUi()
+    {
+        int total = savedList.Items.Count;
+        int checkedCount = savedList.CheckedItems.Count;
+        savedCount.Text = total == 0 ? "" : "已选 " + checkedCount + "/" + total;
+        if (selectAllSavedLink != null)
+        {
+            selectAllSavedLink.Visible = total > 0;
+            selectAllSavedLink.Enabled = checkedCount < total;
+        }
+        if (clearAllSavedLink != null)
+        {
+            clearAllSavedLink.Visible = total > 0;
+            clearAllSavedLink.Enabled = checkedCount > 0;
+        }
+    }
+
     private void RefreshSavedAccounts()
     {
         var selected = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
         foreach (ListViewItem row in savedList.CheckedItems) selected.Add((string)row.Tag);
         var names = new List<string>(savedAccounts.Keys);
         names.Sort(StringComparer.OrdinalIgnoreCase);
+        updatingSavedChecks = true;
         savedList.BeginUpdate();
-        savedList.Items.Clear();
-        foreach (string name in names)
-            savedList.Items.Add(new ListViewItem(name) { Tag = name, Checked = selected.Contains(name) });
-        savedList.EndUpdate();
+        try
+        {
+            savedList.Items.Clear();
+            foreach (string name in names)
+                savedList.Items.Add(new ListViewItem(name) { Tag = name, Checked = selected.Contains(name) });
+        }
+        finally
+        {
+            savedList.EndUpdate();
+            updatingSavedChecks = false;
+        }
         savedList.Visible = names.Count != 0;
         savedEmpty.Visible = names.Count == 0;
+        UpdateSavedSelectionUi();
         ResizeSavedColumn();
     }
 
